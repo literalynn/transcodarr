@@ -18,6 +18,7 @@ Matroska via mkvpropedit, AVANT la validation (qui vérifie leur présence).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import shutil
@@ -288,14 +289,20 @@ def purge_old_logs(log_dir: str, retention_days: int) -> int:
     return removed
 
 
-def purge_orphan_tmp(library_paths: list[str], extra_tmp_dir: str | None = None) -> int:
-    """Purge les fichiers d'encodage orphelins après un crash (§5.2)."""
+def remove_empty_tmp_dir(src_dir: str) -> None:
+    """Retire `<src_dir>/.transcoder_tmp` s'il est vide (absent ou non vide : rien)."""
+    with contextlib.suppress(OSError):
+        os.rmdir(os.path.join(src_dir, TMP_DIR_NAME))
+
+
+def purge_orphan_tmp(src_dirs: list[str], extra_tmp_dir: str | None = None) -> int:
+    """Purge les fichiers d'encodage orphelins après un crash (§5.2).
+
+    `src_dirs` : dossiers des sources des jobs interrompus, seuls à avoir pu
+    laisser des temporaires. Jamais de parcours de bibliothèque : sur NFS à
+    froid il bloquait le démarrage ~50 min (prod, 20/11/2026)."""
     removed = 0
-    roots: list[str] = []
-    for lib in library_paths:
-        for dirpath, dirnames, _files in os.walk(lib):
-            if TMP_DIR_NAME in dirnames:
-                roots.append(os.path.join(dirpath, TMP_DIR_NAME))
+    roots = [os.path.join(d, TMP_DIR_NAME) for d in src_dirs]
     if extra_tmp_dir and os.path.isdir(extra_tmp_dir):
         roots.append(extra_tmp_dir)
     for root in roots:
@@ -309,6 +316,8 @@ def purge_orphan_tmp(library_paths: list[str], extra_tmp_dir: str | None = None)
                     continue
         except OSError:
             continue
+    for d in src_dirs:
+        remove_empty_tmp_dir(d)
     if removed:
         logger.info("Temporaires orphelins purgés : %d fichier(s)", removed)
     return removed

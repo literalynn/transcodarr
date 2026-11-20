@@ -598,3 +598,16 @@ spécial) dont l'audio saute de 269 s — mkvmerge n'y voit que 3 pistes sur 9.
   lieu de « encodeur matériel ».
 - **Codecs de la bibliothèque** : Opus, FLAC et MP3 ont leur couleur (séries 4
   à 6 de la palette validée), stable quel que soit le filtre.
+
+## 2026-11-20 — Démarrage bloqué 50 min après un reboot (0.11.2)
+
+- **Purge des temporaires ciblée** : au démarrage, la purge des temporaires
+  orphelins parcourait toutes les bibliothèques (`os.walk`) avant d'ouvrir le
+  port HTTP. Après un reboot du serveur, cache NFS froid, ce parcours a duré
+  ~50 min (healthcheck en échec 188 fois). Seuls les jobs interrompus
+  (running/validating/replacing) ont pu laisser des temporaires : la purge ne
+  visite plus que les `.transcoder_tmp` des dossiers de leurs sources (+
+  `tmp_dir`), et tourne avant la remise en file qui efface cet état.
+- **`.transcoder_tmp` retiré en fin de job** quand il est vide, sauf si un
+  autre job actif travaille dans le même dossier (pistes d'un album en
+  parallèle). Ils s'accumulaient : 3 145 dossiers vides dans Musique.

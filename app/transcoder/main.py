@@ -91,11 +91,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.capabilities = capabilities
 
-    # 4. Reprise après crash (§5.2)
-    async with session_scope() as session:
-        await recover_after_crash(session)
+    # 4. Reprise après crash (§5.2) : temporaires des jobs interrompus, puis remise en file
     async with session_scope() as session:
         await cleanup_orphan_tmp(session, config)
+    async with session_scope() as session:
+        await recover_after_crash(session)
 
     # 5. Workers + scheduler
     queue_manager = QueueManager(capabilities)

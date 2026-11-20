@@ -210,12 +210,20 @@ def test_purge_orphan_tmp(tmp_path: Path) -> None:
     hidden = lib / "Sub" / ".transcoder_tmp"
     hidden.mkdir(parents=True)
     (hidden / "orphan.mkv").write_bytes(b"z")
+    # Dossier d'un job NON interrompu : jamais visité (plus de parcours de bibliothèque)
+    other = lib / "Autre" / ".transcoder_tmp"
+    other.mkdir(parents=True)
+    (other / "pas_a_moi.mkv").write_bytes(b"z")
     extra = tmp_path / "data_tmp"
     extra.mkdir()
     (extra / "orphan2.mkv").write_bytes(b"z")
-    removed = purge_orphan_tmp([str(lib)], extra_tmp_dir=str(extra))
+    removed = purge_orphan_tmp(
+        [str(lib / "Sub"), str(lib / "Disparu")], extra_tmp_dir=str(extra)
+    )
     assert removed == 2
-    assert not (hidden / "orphan.mkv").exists()
+    assert not hidden.exists()  # vidé puis retiré
+    assert (other / "pas_a_moi.mkv").exists()
+    assert extra.is_dir()  # tmp_dir de config vidé mais conservé
 
 
 # ---------------------------------------------------------------------------

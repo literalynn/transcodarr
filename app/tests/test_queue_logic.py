@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
-from transcoder.core.queue import retry_backoff_s
+from transcoder.core.queue import QueueManager, retry_backoff_s
 from transcoder.events import EventBus
 from transcoder.runtime_config import config_from_values
 
@@ -14,6 +15,27 @@ def test_retry_backoff_progression() -> None:
     assert retry_backoff_s(2) == 600.0
     assert retry_backoff_s(3) == 1200.0
     assert retry_backoff_s(0) == 300.0  # jamais négatif
+
+
+def test_release_tmp_dir_spares_folder_of_other_active_job(tmp_path: Path) -> None:
+    album = tmp_path / "Album"
+    tmp_dir = album / ".transcoder_tmp"
+    tmp_dir.mkdir(parents=True)
+    qm = QueueManager(None)  # type: ignore[arg-type]
+    # Piste 2 du même album en cours : son temporaire peut arriver à tout moment
+    qm._active_jobs[2] = {"path": str(album / "02.flac")}
+    qm._active_jobs[3] = {"path": ""}  # job pas encore préparé
+    qm._release_tmp_dir(str(album / "01.flac"))
+    assert tmp_dir.is_dir()
+    del qm._active_jobs[2]
+    (tmp_dir / "reste.opus").write_bytes(b"z")
+    qm._release_tmp_dir(str(album / "01.flac"))
+    assert tmp_dir.is_dir()  # non vide : conservé
+    (tmp_dir / "reste.opus").unlink()
+    qm._release_tmp_dir(str(album / "01.flac"))
+    assert not tmp_dir.exists()
+    qm._release_tmp_dir(str(album / "01.flac"))  # déjà absent : sans erreur
+    qm._release_tmp_dir("")
 
 
 # ---------------------------------------------------------------------------

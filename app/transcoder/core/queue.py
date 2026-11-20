@@ -103,6 +103,7 @@ from transcoder.core.replace import (
     make_dry_run_path,
     make_tmp_path,
     purge_orphan_tmp,
+    remove_empty_tmp_dir,
     replace_original,
 )
 from transcoder.core.rules import NoRuleError, ResolvedRule, build_transcoder_tag, resolve_rule
@@ -794,6 +795,19 @@ class QueueManager:
             info = self._active_jobs.pop(job_id, None)
             if info is not None:
                 event_bus.publish_queue({"type": "job_finished", "job_id": job_id})
+                self._release_tmp_dir(info["path"])
+
+    def _release_tmp_dir(self, src_path: str) -> None:
+        """Retire le .transcoder_tmp vide du dossier source en fin de job, sauf
+        si un autre job actif travaille dans le même dossier (pistes d'un album
+        en parallèle). Volontairement synchrone, comme make_tmp_path : les deux
+        ne peuvent pas s'entrelacer sur la boucle asyncio."""
+        if not src_path:
+            return
+        src_dir = os.path.dirname(src_path)
+        if any(os.path.dirname(j["path"]) == src_dir for j in self._active_jobs.values()):
+            return
+        remove_empty_tmp_dir(src_dir)
 
     async def _prepare(
         self,
@@ -1291,8 +1305,10 @@ class QueueManager:
                 with contextlib.suppress(OSError):
                     os.unlink(prep.metadata_path)
             self._cancel_events.pop(job_id, None)
-            if self._active_jobs.pop(job_id, None) is not None:
+            info = self._active_jobs.pop(job_id, None)
+            if info is not None:
                 event_bus.publish_queue({"type": "job_finished", "job_id": job_id})
+                self._release_tmp_dir(info["path"])
 
     async def _prepare_audio(
         self, work: _ClaimedWork, slot: int, config: RuntimeConfig
@@ -2338,11 +2354,13 @@ async def review_estimated_no_gain(
 # ---------------------------------------------------------------------------
 # Reprise après crash (§5.2)
 # ---------------------------------------------------------------------------
+_STALE_JOB_STATES = (JobState.RUNNING, JobState.VALIDATING, JobState.REPLACING)
+
+
 async def recover_after_crash(session: AsyncSession) -> int:
     """running/validating/replacing → queued ; fichiers processing → queued."""
-    stale_states = (JobState.RUNNING, JobState.VALIDATING, JobState.REPLACING)
     stale_jobs = (
-        (await session.execute(select(Job).where(Job.state.in_(stale_states))))
+        (await session.execute(select(Job).where(Job.state.in_(_STALE_JOB_STATES))))
         .scalars()
         .all()
     )
@@ -2362,13 +2380,22 @@ async def recover_after_crash(session: AsyncSession) -> int:
 
 
 async def cleanup_orphan_tmp(session: AsyncSession, config: RuntimeConfig) -> int:
-    """Purge des temporaires orphelins au démarrage (§5.2)."""
-    paths = (
-        (await session.execute(select(Library.path).where(Library.enabled.is_(True))))
+    """Purge des temporaires orphelins au démarrage (§5.2), AVANT
+    recover_after_crash : seuls les jobs interrompus ont pu en laisser, on ne
+    visite que les dossiers de leurs sources, jamais toute la bibliothèque."""
+    src_paths = (
+        (
+            await session.execute(
+                select(MediaFile.path)
+                .join(Job, Job.media_file_id == MediaFile.id)
+                .where(Job.state.in_(_STALE_JOB_STATES))
+            )
+        )
         .scalars()
         .all()
     )
-    return await asyncio.to_thread(purge_orphan_tmp, list(paths), config.tmp_dir)
+    src_dirs = sorted({os.path.dirname(p) for p in src_paths})
+    return await asyncio.to_thread(purge_orphan_tmp, src_dirs, config.tmp_dir)
 
 
 # ---------------------------------------------------------------------------
