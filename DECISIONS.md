@@ -628,3 +628,17 @@ spécial) dont l'audio saute de 269 s — mkvmerge n'y voit que 3 pistes sur 9.
   donc une coupure en plein parcours effaçait les fiches et l'historique de
   fichiers bien présents. Une fiche n'est supprimée que si le disque confirme
   l'absence du fichier.
+
+## 2026-12-26 — Tableau de bord trop bavard (0.11.4)
+
+- **Un rechargement par délai, pas par événement** : chaque job fini envoie
+  deux événements, et chacun rechargeait les 10 statistiques. Une série de
+  morceaux courts a donné 913 requêtes en une minute, occupé les 20 connexions
+  à la base et renvoyé des erreurs 500. Désormais au plus une fois par seconde
+  pour la file et les listes, toutes les 30 s pour les statistiques. Même rafale
+  de 30 jobs rejouée en local : 192 requêtes de statistiques avant, 15 après.
+- **Gain par résolution groupé en SQL** : 420 000 jobs étaient lus un par un sur
+  la boucle asyncio (9,9 s, API bloquée). Postgres rend 362 groupes en 0,3 s,
+  avec les mêmes moyennes.
+- **Fiabilité** : retrait d'un comptage distinct jamais utilisé (1,3 s → 0,2 s
+  pour cette requête).

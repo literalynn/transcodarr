@@ -9,6 +9,11 @@ export interface QueueEvent {
   [key: string]: unknown;
 }
 
+// Un job fini rend ces données périmées. Des morceaux courts finissent à
+// plusieurs par seconde : un rechargement par délai, pas un par événement
+// (913 requêtes de stats en une minute saturaient la base)
+const REFRESH_DELAY_MS = { jobs: 1000, queue: 1000, files: 1000, file: 1000, stats: 30000 };
+
 export function useQueueSocket(): { active: ActiveJob[]; connected: boolean } {
   const [active, setActive] = useState<ActiveJob[]>([]);
   const [connected, setConnected] = useState(false);
@@ -19,6 +24,19 @@ export function useQueueSocket(): { active: ActiveJob[]; connected: boolean } {
     let ws: WebSocket | null = null;
     let closed = false;
     let retry: number | undefined;
+    const pending = new Map<string, number>();
+
+    const refresh = () => {
+      for (const [key, delay] of Object.entries(REFRESH_DELAY_MS)) {
+        if (pending.has(key)) continue;
+        const timer = window.setTimeout(() => {
+          pending.delete(key);
+          // Sans relancer une requête encore en cours : le serveur, lui, finirait les deux
+          void qc.invalidateQueries({ queryKey: [key] }, { cancelRefetch: false });
+        }, delay);
+        pending.set(key, timer);
+      }
+    };
 
     const connect = () => {
       const proto = window.location.protocol === "https:" ? "wss" : "ws";
@@ -69,23 +87,15 @@ export function useQueueSocket(): { active: ActiveJob[]; connected: boolean } {
           case "job_finished":
           case "job_cancelled": {
             map.delete(event.job_id as number);
-            void qc.invalidateQueries({ queryKey: ["jobs"] });
-            void qc.invalidateQueries({ queryKey: ["queue"] });
-            void qc.invalidateQueries({ queryKey: ["stats"] });
-            void qc.invalidateQueries({ queryKey: ["files"] });
+            refresh();
             break;
           }
           case "job_success":
           case "job_failed":
           case "job_no_gain":
-          case "scan_finished": {
-            void qc.invalidateQueries({ queryKey: ["files"] });
-            void qc.invalidateQueries({ queryKey: ["file"] });
-            void qc.invalidateQueries({ queryKey: ["queue"] });
-            void qc.invalidateQueries({ queryKey: ["stats"] });
-            void qc.invalidateQueries({ queryKey: ["jobs"] });
+          case "scan_finished":
+            refresh();
             break;
-          }
           default:
             break;
         }
@@ -96,6 +106,7 @@ export function useQueueSocket(): { active: ActiveJob[]; connected: boolean } {
     return () => {
       closed = true;
       if (retry !== undefined) window.clearTimeout(retry);
+      for (const timer of pending.values()) window.clearTimeout(timer);
       ws?.close();
     };
   }, [qc]);

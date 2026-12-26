@@ -518,3 +518,49 @@ async def test_scan_off_loop_keeps_rows_renamed_meanwhile(
             if lib_obj is not None:
                 await session.delete(lib_obj)
         await dispose_engine()
+
+
+async def test_gain_by_bucket_is_weighted_by_job_count(tmp_path: Path) -> None:
+    """Regroupé en SQL par résolution brute puis par bucket : la moyenne reste
+    celle des jobs, pas une moyenne de moyennes."""
+    import datetime
+    from decimal import Decimal
+
+    from transcoder.api.routers.stats import gain_by_bucket
+    from transcoder.db import dispose_engine, get_session_factory
+    from transcoder.enums import JobState, MediaStatus, MediaType
+    from transcoder.models import Job, Library, MediaFile
+
+    codec = f"test-{uuid.uuid4().hex[:8]}"
+    try:
+        async with get_session_factory()() as session:  # jamais commité
+            lib = Library(
+                name=codec, path=str(tmp_path), priority=10_000, scan_cron=None,
+                dry_run=False, media_type=MediaType.VIDEO,
+            )
+            session.add(lib)
+            await session.flush()
+            mf = MediaFile(library_id=lib.id, path=str(tmp_path / "a.mkv"), status=MediaStatus.DONE)
+            session.add(mf)
+            await session.flush()
+            session.add_all(
+                Job(
+                    media_file_id=mf.id, library_id=lib.id, state=JobState.SUCCESS,
+                    dry_run=False, rule_hash="x", dst_codec=codec, src_resolution=resolution,
+                    gain_percent=Decimal(gain),
+                    finished_at=datetime.datetime.now(tz=datetime.UTC),
+                )
+                for resolution, gain in (
+                    ("1920x1080", "10"), ("1920x1080", "20"), ("1920x1080", "30"),
+                    ("1920x1036", "80"), ("3840x2160", "50"),
+                    ("illisible", "99"), ("1920xabc", "99"), (None, "99"),
+                )
+            )
+            await session.flush()
+            rows = [r for r in await gain_by_bucket(session=session, days=None) if r["codec"] == codec]
+        assert rows == [
+            {"resolution": "2160p", "codec": codec, "avg_gain_percent": 50.0, "count": 1},
+            {"resolution": "1080p", "codec": codec, "avg_gain_percent": 35.0, "count": 4},
+        ]
+    finally:
+        await dispose_engine()

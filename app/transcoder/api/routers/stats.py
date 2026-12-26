@@ -336,13 +336,16 @@ async def gain_by_bucket(
             for src, dst, gain, count in music_rows
         ]
 
+    # Groupé en SQL : 420 000 jobs lus un par un bloquaient la boucle asyncio
     rows = (
         await session.execute(
-            select(Job.src_resolution, Job.dst_codec, Job.gain_percent).where(*conditions)
+            select(Job.src_resolution, Job.dst_codec, func.sum(Job.gain_percent), func.count())
+            .where(*conditions)
+            .group_by(Job.src_resolution, Job.dst_codec)
         )
     ).all()
     agg: dict[tuple[str, str], tuple[float, int]] = {}
-    for res, codec, gain in rows:
+    for res, codec, gain, n in rows:
         if not res or "x" not in res or gain is None:
             continue
         try:
@@ -351,7 +354,7 @@ async def gain_by_bucket(
             continue
         key = (bucket_for_height(height).value, codec or "?")
         total, count = agg.get(key, (0.0, 0))
-        agg[key] = (total + float(gain), count + 1)
+        agg[key] = (total + float(gain), count + n)
     bucket_order = {"2160p": 0, "1440p": 1, "1080p": 2, "720p": 3, "576p": 4, "480p": 5}
     return [
         {
@@ -571,7 +574,6 @@ async def reliability(
                 is_early,
                 func.count(),
                 func.coalesce(func.sum(Job.duration_s), 0),
-                func.count(func.distinct(Job.media_file_id)),
             )
             .where(*job_filter)
             .group_by(Job.state, is_preflight, is_early)
@@ -580,7 +582,7 @@ async def reliability(
     counts = {"success": 0, "failed": 0, "no_gain": 0, "no_gain_early": 0,
               "no_gain_preflight": 0, "cancelled": 0}
     gpu_s = {"success": 0.0, "failed": 0.0, "no_gain": 0.0, "cancelled": 0.0}
-    for state, is_preflight, is_early, n, dur, _files in rows:
+    for state, is_preflight, is_early, n, dur in rows:
         if state is JobState.SUCCESS:
             counts["success"] += n
             gpu_s["success"] += float(dur)
