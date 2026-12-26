@@ -420,3 +420,101 @@ async def test_music_final_path_held_by_stale_row(tmp_path: Path) -> None:
             if lib_obj is not None:
                 await session.delete(lib_obj)
         await dispose_engine()
+
+
+async def test_scan_off_loop_keeps_rows_renamed_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Le parcours et les stat ne tournent pas sur la boucle (API figée 3 jours
+    par une coupure NFS), et une fiche renommée par un job pendant le parcours,
+    ou devenue illisible, n'est pas prise pour un fichier disparu."""
+    import threading
+
+    from sqlalchemy import select
+
+    from transcoder.core import scanner
+    from transcoder.core.dovi import DvCapabilities
+    from transcoder.db import dispose_engine, session_scope
+    from transcoder.enums import MediaStatus, MediaType
+    from transcoder.models import Library, MediaFile
+
+    media_dir = tmp_path / "Musique"
+    media_dir.mkdir()
+    # 01 est renommé après avoir été listé, 02 avant
+    flacs = [media_dir / "01.flac", media_dir / "02.flac"]
+    opus = [f.with_suffix(".opus") for f in flacs]
+    gone, unreadable = media_dir / "03.flac", media_dir / "04.flac"
+    for f in flacs:
+        f.touch()
+
+    async with session_scope() as session:
+        lib = Library(
+            name=f"scan-test-{uuid.uuid4().hex[:8]}", path=str(media_dir), priority=10_000,
+            scan_cron=None, dry_run=False, media_type=MediaType.MUSIC,
+            include_extensions=["flac", "opus"],
+        )
+        session.add(lib)
+        await session.flush()
+        lib_id = lib.id
+        session.add_all(
+            MediaFile(library_id=lib_id, path=str(p), status=MediaStatus.DONE)
+            for p in (*flacs, gone, unreadable)
+        )
+
+    walked, renamed = threading.Event(), threading.Event()
+    real_walk, real_stat = scanner._walk_media_files, os.stat
+    stat_on_loop: list[str] = []
+
+    def walk_during_a_job(root: str) -> list[str]:
+        paths = real_walk(root)
+        walked.set()
+        # Sur la boucle, le job ci-dessous ne pourrait pas avancer
+        assert renamed.wait(timeout=10), "parcours sur la boucle asyncio"
+        return [paths[0], real_walk(root)[1]]
+
+    def spy_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if str(path).startswith(str(media_dir)):
+            if threading.current_thread() is threading.main_thread():
+                stat_on_loop.append(str(path))
+            if str(path) == str(unreadable):
+                raise TimeoutError("NFS")
+        return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    async def jobs_rename_flacs() -> None:
+        await asyncio.to_thread(walked.wait, 10)
+        async with session_scope() as session:
+            for src, dst in zip(flacs, opus, strict=True):
+                src.rename(dst)
+                mf = (
+                    await session.execute(select(MediaFile).where(MediaFile.path == str(src)))
+                ).scalar_one()
+                mf.path = str(dst)
+        renamed.set()
+
+    monkeypatch.setattr(scanner, "_walk_media_files", walk_during_a_job)
+    monkeypatch.setattr(os, "stat", spy_stat)
+    try:
+        async with session_scope() as session:
+            lib_obj = await session.get(Library, lib_id)
+            assert lib_obj is not None
+            result, _ = await asyncio.gather(
+                scanner.scan_library(
+                    session, lib_obj, config=_runtime_config(tmp_path),
+                    dv_caps=DvCapabilities(libplacebo_dv=False, libplacebo=False),
+                ),
+                jobs_rename_flacs(),
+            )
+        assert result.removed == 1, result.as_dict()
+        assert stat_on_loop == []
+        async with session_scope() as session:
+            paths = set(
+                await session.scalars(select(MediaFile.path).where(MediaFile.library_id == lib_id))
+            )
+        assert paths == {*map(str, opus), str(unreadable)}
+    finally:
+        monkeypatch.undo()
+        async with session_scope() as session:
+            lib_obj = await session.get(Library, lib_id)
+            if lib_obj is not None:
+                await session.delete(lib_obj)
+        await dispose_engine()

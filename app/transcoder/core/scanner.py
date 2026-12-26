@@ -12,6 +12,7 @@ Déroulé par fichier :
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import decimal
 import fnmatch
@@ -23,6 +24,7 @@ from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from transcoder import TOOL_ID
 from transcoder.core.audio import AudioTarget, gain_hopeless
@@ -329,9 +331,12 @@ async def scan_library(
     Sur une grosse bibliothèque (des dizaines de milliers de fichiers), la
     sonde prend des heures : commit PAR LOTS (_COMMIT_EVERY fichiers) pour
     que l'état soit visible dans l'UI au fil de l'eau, progression loggée
-    et remontée via on_progress. Le commit final reste à l'appelant."""
+    et remontée via on_progress. Le commit final reste à l'appelant.
+
+    Accès disque toujours dans un thread : sur la boucle asyncio, un NFS lent
+    ou coupé figeait l'API et les workers (prod, 22-25/12/2026)."""
     result = ScanResult()
-    if not os.path.isdir(library.path):
+    if not await asyncio.to_thread(os.path.isdir, library.path):
         result.errors.append(f"chemin inexistant : {library.path}")
         logger.error("Scan %s : chemin inexistant %s", library.name, library.path)
         return result
@@ -345,22 +350,23 @@ async def scan_library(
         .scalars()
         .all()
     )
-    existing_rows = (
-        (
-            await session.execute(
-                select(MediaFile).where(MediaFile.library_id == library.id)
-            )
-        )
-        .scalars()
-        .all()
+    # Parcours AVANT la lecture des fiches : un job peut finir pendant ce temps
+    # et renommer sa fiche (.flac → .opus), elle serait lue périmée
+    all_paths = await asyncio.to_thread(_walk_media_files, library.path)
+    # Par lots et sans `probe` (jamais lu ici) : 390 000 fiches chargées d'un
+    # bloc figeaient aussi la boucle
+    rows = await session.stream_scalars(
+        select(MediaFile)
+        .where(MediaFile.library_id == library.id)
+        .options(defer(MediaFile.probe))
+        .execution_options(yield_per=500)
     )
-    by_path: dict[str, MediaFile] = {m.path: m for m in existing_rows}
+    by_path: dict[str, MediaFile] = {m.path: m async for m in rows}
     seen: set[str] = set()
     jf_dates = jellyfin_dates or {}
     music = library.media_type is MediaType.MUSIC
     target = AudioTarget(library.audio_codec, library.audio_container, library.audio_bitrate_kbps)
 
-    all_paths = _walk_media_files(library.path)
     total = len(all_paths)
     logger.info("Scan %s : %d fichiers à examiner", library.name, total)
     processed = 0
@@ -388,7 +394,7 @@ async def scan_library(
         result.scanned += 1
         seen.add(path)
         try:
-            st = os.stat(path)
+            st = await asyncio.to_thread(os.stat, path)
         except OSError as exc:
             result.errors.append(f"{path} : stat impossible ({exc})")
             continue
@@ -540,9 +546,25 @@ async def scan_library(
 
     # --- Fichiers disparus ----------------------------------------------------
     for path, mf in by_path.items():
-        if path not in seen and mf.status is not MediaStatus.PROCESSING:
-            await session.delete(mf)
-            result.removed += 1
+        if path in seen or mf.status is MediaStatus.PROCESSING:
+            continue
+        if file_matches_filters(
+            os.path.relpath(path, library.path),
+            include_extensions=library.include_extensions,
+            exclude_globs=library.exclude_globs,
+        ):
+            # Absent du parcours ≠ disparu : renommé par un job entre-temps, ou
+            # dossier illisible (os.walk ignore les erreurs NFS)
+            try:
+                await asyncio.to_thread(os.stat, path)
+                continue
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError as exc:
+                result.errors.append(f"{path} : stat impossible ({exc})")
+                continue
+        await session.delete(mf)
+        result.removed += 1
 
     logger.info(
         "Scan %s : %d fichiers, %d nouveaux, %d en queue (%d re-queue config), "

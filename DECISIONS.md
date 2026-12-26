@@ -611,3 +611,20 @@ spécial) dont l'audio saute de 269 s — mkvmerge n'y voit que 3 pistes sur 9.
 - **`.transcoder_tmp` retiré en fin de job** quand il est vide, sauf si un
   autre job actif travaille dans le même dossier (pistes d'un album en
   parallèle). Ils s'accumulaient : 3 145 dossiers vides dans Musique.
+
+## 2026-12-26 — Appli figée pendant les scans (0.11.3)
+
+- **Disque hors de la boucle asyncio** : le scan parcourait les bibliothèques
+  et lisait la date de chaque fichier sur le fil principal. Un NFS lent rendait
+  l'interface inutilisable (10 à 20 s par requête) ; une coupure réseau a figé
+  l'API et les workers du 22 au 25/12. Ces accès passent par un thread.
+- **Fiches lues par lots, sans `probe`** : 390 000 fiches chargées d'un bloc
+  figeaient aussi la boucle. Mesuré sur 61 000 fiches : blocage de 3,3 s ramené
+  à 0,06 s, lecture 5 fois plus rapide.
+- **Fiches lues APRÈS le parcours** : un job peut désormais finir pendant le
+  parcours et renommer sa fiche (.flac → .opus). Lue avant, elle provoquait un
+  doublon (contrainte d'unicité) qui annulait le scan.
+- **Absent du parcours ≠ disparu** : `os.walk` ignore les erreurs de lecture,
+  donc une coupure en plein parcours effaçait les fiches et l'historique de
+  fichiers bien présents. Une fiche n'est supprimée que si le disque confirme
+  l'absence du fichier.
