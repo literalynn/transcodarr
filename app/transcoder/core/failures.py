@@ -61,15 +61,6 @@ class Failure:
     detail: str | None = None
 
 
-def parse_category(value: str | None) -> FailureCategory | None:
-    if not value:
-        return None
-    try:
-        return FailureCategory(value)
-    except ValueError:
-        return FailureCategory.UNKNOWN
-
-
 # ---------------------------------------------------------------------------
 # Codes de sortie FFmpeg
 # ---------------------------------------------------------------------------

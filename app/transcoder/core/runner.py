@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -39,6 +40,11 @@ class ProgressUpdate:
     total_size_bytes: int | None
     eta_s: float | None
     finished: bool
+
+
+# Coupure du stockage pendant la lecture. « Invalid data » (source abîmée) est
+# exclu : la validation de durée et d'intégrité juge ces fichiers
+_READ_ERROR = re.compile(r"Error during demuxing: (?!Invalid data|End of file)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,9 +161,11 @@ async def _consume_stderr(
             if not raw:
                 break
             line = raw.decode("utf-8", "replace").rstrip("\n")
-            log_file.write(line + "\n")
-            log_file.flush()
             tail.append(line)
+            # Disque plein : continuer à lire, sinon FFmpeg se bloque sur sa sortie
+            with contextlib.suppress(OSError):
+                log_file.write(line + "\n")
+                log_file.flush()
             if on_log_line is not None:
                 await on_log_line(line)
 
@@ -210,6 +218,11 @@ async def run_ffmpeg(
     watcher = asyncio.create_task(_watch_cancel())
     try:
         await proc.wait()
+    except asyncio.CancelledError:
+        # Arrêt de l'application : sans ce kill, elle attendait la fin de l'encodage
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        raise
     finally:
         watcher.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -220,10 +233,15 @@ async def run_ffmpeg(
     def _avg(samples: list[float]) -> float | None:
         return round(sum(samples) / len(samples), 2) if samples else None
 
+    exit_code = proc.returncode if proc.returncode is not None else -1
+    log_tail = "\n".join(tail)
+    if exit_code == 0 and _READ_ERROR.search(log_tail):
+        # FFmpeg rend 0 quand la lecture de la source s'interrompt : sortie tronquée
+        exit_code = 1
     return RunResult(
-        exit_code=proc.returncode if proc.returncode is not None else -1,
+        exit_code=exit_code,
         cancelled=cancelled,
         avg_fps=_avg(fps_samples),
         avg_speed=_avg(speed_samples),
-        log_tail="\n".join(tail),
+        log_tail=log_tail,
     )

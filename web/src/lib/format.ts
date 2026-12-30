@@ -40,6 +40,19 @@ export function formatDate(iso: string | null | undefined): string {
   });
 }
 
+/** Heure seule, à l'heure du navigateur. */
+export function formatTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  return new Date(iso).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+}
+
+/** Date ISO (UTC) → valeur d'un champ datetime-local, qui est en heure locale. */
+export function toLocalInput(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
 export function formatPercent(value: number | null | undefined, digits = 1): string {
   if (value === null || value === undefined) return "—";
   return `${value.toFixed(digits)} %`;

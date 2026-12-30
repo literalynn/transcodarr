@@ -147,7 +147,6 @@ def default_app_settings(
     return {
         "ffmpeg_path": "/usr/lib/jellyfin-ffmpeg/ffmpeg",
         "ffprobe_path": "/usr/lib/jellyfin-ffmpeg/ffprobe",
-        "dovi_tool_path": "/usr/local/bin/dovi_tool",
         "mkvpropedit_path": "/usr/bin/mkvpropedit",
         # sibling = <dossier_du_fichier>/.transcoder_tmp (rename atomique garanti) ;
         # data_tmp n'est utilisé que si même filesystem (détection st_dev, §9.3)
@@ -171,7 +170,6 @@ def default_app_settings(
         "max_retries": 2,
         # Abandon anticipé si la taille projetée dépasse le seuil de gain (§5.5.7)
         "early_abort_no_gain": True,
-        "progress_snapshot_interval_s": 10,
         "preflight_gain_check": True,
         "preflight_decode_check": True,
         "auto_fallback": True,

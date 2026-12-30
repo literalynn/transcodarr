@@ -12,7 +12,7 @@ from transcoder.core.queue import QueueManager, recover_stale_jobs
 from transcoder.db import get_db
 from transcoder.enums import MediaStatus
 from transcoder.models import AppSetting, Library, MediaFile
-from transcoder.runtime_config import load_runtime_config
+from transcoder.runtime_config import load_runtime_config, quiet_until
 
 router = APIRouter(prefix="/queue", tags=["queue"])
 
@@ -23,18 +23,23 @@ async def queue_state(
     qm: QueueManager = Depends(get_queue_manager),
 ) -> schemas.QueueState:
     config = await load_runtime_config(session)
-    waiting = (
-        await session.scalar(
-            select(func.count())
-            .select_from(MediaFile)
-            .where(MediaFile.status == MediaStatus.QUEUED)
+    counts = dict(
+        (
+            await session.execute(
+                select(MediaFile.status, func.count())
+                .where(MediaFile.status.in_((MediaStatus.QUEUED, MediaStatus.FAILED)))
+                .group_by(MediaFile.status)
+            )
         )
-    ) or 0
+        .all()
+    )
     return schemas.QueueState(
         paused=config.queue_paused,
         workers=qm.worker_count(),
         active=[schemas.ActiveJob(**j) for j in qm.active_jobs()],
-        waiting_count=waiting,
+        waiting_count=counts.get(MediaStatus.QUEUED, 0),
+        failed_count=counts.get(MediaStatus.FAILED, 0),
+        quiet_until=quiet_until(config),
     )
 
 
@@ -87,7 +92,18 @@ async def recover_stale(
 async def reorder(
     payload: schemas.ReorderRequest, session: AsyncSession = Depends(get_db)
 ) -> schemas.ActionResult:
-    """Priorité manuelle (drag §7.2) : l'ordre reçu devient manual_rank 1..N."""
+    """Priorité manuelle (drag §7.2) : l'ordre reçu devient manual_rank 1..N, devant
+    les fichiers déjà classés qu'il ne cite pas (l'UI n'en affiche qu'une partie)."""
+    await session.execute(
+        update(MediaFile)
+        .where(
+            MediaFile.status == MediaStatus.QUEUED,
+            MediaFile.manual_rank > 0,
+            MediaFile.id.not_in(payload.media_file_ids),
+        )
+        .values(manual_rank=MediaFile.manual_rank + len(payload.media_file_ids))
+        .execution_options(synchronize_session=False)
+    )
     for rank, media_id in enumerate(payload.media_file_ids, start=1):
         await session.execute(
             update(MediaFile).where(MediaFile.id == media_id).values(manual_rank=rank)

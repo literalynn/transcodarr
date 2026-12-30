@@ -40,10 +40,12 @@ async def list_libraries(session: AsyncSession = Depends(get_db)) -> list[Librar
 
 @router.post("", response_model=schemas.LibraryOut, status_code=201)
 async def create_library(
-    payload: schemas.LibraryCreate, session: AsyncSession = Depends(get_db)
+    payload: schemas.LibraryCreate,
+    session: AsyncSession = Depends(get_db),
+    scheduler: ScanScheduler = Depends(get_scan_scheduler),
 ) -> Library:
     # Validation d'existence du chemin côté serveur (§7.5)
-    if not os.path.isdir(payload.path):
+    if not await asyncio.to_thread(os.path.isdir, payload.path):
         raise HTTPException(422, f"chemin inexistant dans le conteneur : {payload.path}")
     dup = await session.scalar(
         select(func.count())
@@ -98,7 +100,8 @@ async def create_library(
                         bufsize_kbps=default_bufsize_kbps(target),
                     )
                 )
-    await session.flush()
+    await session.commit()  # le planificateur relit la base dans sa propre session
+    await scheduler.reload()
     return lib
 
 
@@ -111,7 +114,7 @@ async def patch_library(
 ) -> Library:
     lib = await _get_library(session, library_id)
     data = payload.model_dump(exclude_unset=True)
-    if "path" in data and data["path"] is not None and not os.path.isdir(data["path"]):
+    if data.get("path") is not None and not await asyncio.to_thread(os.path.isdir, data["path"]):
         raise HTTPException(422, f"chemin inexistant dans le conteneur : {data['path']}")
 
     simple_fields = (
@@ -134,7 +137,7 @@ async def patch_library(
         lib.scan_cron = None
     if payload.clear_dry_run:
         lib.dry_run = None
-    await session.flush()
+    await session.commit()  # le planificateur relit la base dans sa propre session
     await scheduler.reload()
     return lib
 
@@ -147,7 +150,7 @@ async def delete_library(
 ) -> None:
     lib = await _get_library(session, library_id)
     await session.delete(lib)
-    await session.flush()
+    await session.commit()  # le planificateur relit la base dans sa propre session
     await scheduler.reload()
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import os
 from typing import Any
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from transcoder.api import schemas
 from transcoder.api.deps import get_queue_manager
 from transcoder.core.queue import QueueManager, reset_for_retry
+from transcoder.core.replace import ReplaceError, restore_from_trash
 from transcoder.db import get_db
 from transcoder.enums import JobState, MediaStatus
 from transcoder.models import Job, MediaFile
@@ -124,8 +126,64 @@ async def _get_job(session: AsyncSession, job_id: int) -> Job:
 
 
 @router.get("/{job_id}", response_model=schemas.JobDetail)
-async def job_detail(job_id: int, session: AsyncSession = Depends(get_db)) -> Job:
-    return await _get_job(session, job_id)
+async def job_detail(job_id: int, session: AsyncSession = Depends(get_db)) -> schemas.JobDetail:
+    job = await _get_job(session, job_id)
+    detail = schemas.JobDetail.model_validate(job)
+    if job.trashed_path:
+        detail.restorable = await asyncio.to_thread(os.path.exists, job.trashed_path)
+    return detail
+
+
+@router.post("/{job_id}/restore", response_model=schemas.ActionResult)
+async def restore_original(
+    job_id: int, session: AsyncSession = Depends(get_db)
+) -> schemas.ActionResult:
+    """Remet l'original depuis la corbeille à la place de la version transcodée.
+    Le fichier passe en « ignoré » : sinon le prochain scan le réencoderait."""
+    job = await _get_job(session, job_id)
+    mf = await session.get(MediaFile, job.media_file_id, with_for_update=True)
+    if job.state is not JobState.SUCCESS or not (job.trashed_path and job.src_path and job.dst_path):
+        raise HTTPException(409, "aucun original à restaurer pour ce job")
+    if mf is None or mf.path != job.dst_path or mf.size_bytes != job.dst_size_bytes:
+        raise HTTPException(409, "le fichier a changé depuis cet encodage : restauration refusée")
+    if mf.status is MediaStatus.PROCESSING:
+        raise HTTPException(409, "fichier en cours de traitement")
+    if job.src_path != job.dst_path and await session.scalar(
+        select(MediaFile.id).where(MediaFile.path == job.src_path)
+    ):
+        raise HTTPException(409, "un autre fichier occupe déjà l'emplacement d'origine")
+    try:
+        size = await asyncio.to_thread(os.path.getsize, job.dst_path)
+        if size != job.dst_size_bytes:
+            raise ReplaceError("le fichier a changé depuis cet encodage : restauration refusée")
+        await asyncio.to_thread(restore_from_trash, job.trashed_path, job.src_path, job.dst_path)
+    except (OSError, ReplaceError) as exc:
+        reason = getattr(exc, "strerror", None) or exc
+        raise HTTPException(409, f"restauration impossible : {reason}") from exc
+    job.trashed_path = None
+    mf.path = job.src_path
+    mf.status = MediaStatus.IGNORED
+    mf.manual_rank = None
+    mf.transcoder_tag = None
+    mf.applied_rule_hash = None
+    # Resondé au prochain scan
+    mf.size_bytes = None
+    mf.last_error = "original restauré depuis la corbeille"
+    return schemas.ActionResult(ok=True, detail="original restauré, fichier ignoré")
+
+
+async def read_log(job: Job) -> str:
+    """Fichier de log s'il existe encore, sinon la fin gardée en base."""
+
+    def read(path: str) -> str | None:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        except OSError:
+            return None
+
+    content = await asyncio.to_thread(read, job.log_path) if job.log_path else None
+    return content if content is not None else job.log_tail or ""
 
 
 @router.get("/{job_id}/log", response_class=PlainTextResponse)
@@ -134,13 +192,7 @@ async def job_log(
     download: bool = False,
     session: AsyncSession = Depends(get_db),
 ) -> PlainTextResponse:
-    job = await _get_job(session, job_id)
-    content = ""
-    if job.log_path and os.path.exists(job.log_path):
-        with open(job.log_path, encoding="utf-8", errors="replace") as fh:
-            content = fh.read()
-    elif job.log_tail:
-        content = job.log_tail
+    content = await read_log(await _get_job(session, job_id))
     headers = {}
     if download:
         headers["Content-Disposition"] = f'attachment; filename="job_{job_id}.log"'

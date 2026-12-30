@@ -22,7 +22,8 @@ from pathlib import Path
 from sqlalchemy import select
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
-from starlette.types import Scope
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from transcoder.api.routers import files, gpus, jobs, libraries, queue, stats, system, ws
 from transcoder.config import get_settings
@@ -85,7 +86,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     capabilities = await detect_capabilities(
         ffmpeg_path=config.ffmpeg_path,
         ffprobe_path=config.ffprobe_path,
-        dovi_tool_path=config.dovi_tool_path,
         mkvpropedit_path=config.mkvpropedit_path,
         gpus=gpu_configs,
     )
@@ -129,6 +129,19 @@ async def _run_backfill() -> None:
         logger.exception("Reclassement de l'historique des échecs interrompu")
 
 
+class WakeWorkers:
+    """Reprise, relance, réglage : toute action de l'API peut donner du travail.
+    Réveil après la requête entière, donc après le commit de sa transaction."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await self.app(scope, receive, send)
+        if scope["type"] == "http" and scope["method"] not in ("GET", "HEAD"):
+            scope["app"].state.queue_manager.wake()
+
+
 class SpaStaticFiles(StaticFiles):
     """Fichiers statiques avec fallback SPA : toute route inconnue (hors
     /api et /ws, matchées avant le mount) sert index.html pour que le
@@ -170,6 +183,8 @@ def create_app() -> FastAPI:
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
     )
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    app.add_middleware(WakeWorkers)
     api_prefix = "/api/v1"
     app.include_router(libraries.router, prefix=api_prefix)
     app.include_router(gpus.router, prefix=api_prefix)

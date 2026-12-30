@@ -73,7 +73,7 @@ Battle-tested on a single-server library of ~70k files.
   produces the infamous green/purple picture. Files that can't be converted safely are
   skipped, never botched.
 - HDR10 mastering metadata (MDCV / MaxCLL) is always present in the output, from the
-  source, the DV RPU (L6) or logged safe defaults.
+  source or logged safe defaults.
 
 ### Safety
 
@@ -82,7 +82,13 @@ Battle-tested on a single-server library of ~70k files.
   present, no residual DOVI), and a DV anti-color-shift check (SSIM + chroma delta against
   a profile-correct reference decode).
 - **Atomic replacement** — encodes are written next to the source (same filesystem →
-  atomic `rename()`); mtime, owner and permissions are restored.
+  atomic `rename()`); mtime, owner and permissions are restored. The original stays in
+  place until its trash copy exists and the new file is complete, so an interruption at
+  any step never leaves a missing file.
+- **One-click restore** — while an original is still in the trash, its job page can put it
+  back. The file is then ignored, so the next scan doesn't re-encode it.
+- **Unmounted share guard** — a known library that suddenly looks empty stops the scan
+  with an error instead of wiping its records.
 - **Anti-loop marker** — a container tag records the settings each file was encoded with.
   Files are only re-queued when *your config* changes or when Radarr/Sonarr upgrades the
   file (detected by content, not name). A mid-encode guard stops a stale encode from ever
@@ -100,11 +106,15 @@ Battle-tested on a single-server library of ~70k files.
   progress, and stats over 24 h / 7 d / 30 d / all, for video, music or both: success
   rate, failure causes, space saved, throughput, gain per resolution bucket (per source
   codec for music), library codec split.
+- Files page: every known file with its state, searchable, with force and ignore actions.
 - Queue with drag-to-reorder, filterable history of every attempt, failures view with
   bulk retry.
 - Per-job diagnostics: cause and remedy, pre-flight result, track plan, validation
   report, attempt timeline, exact FFmpeg command, searchable live logs.
-- Library, GPU and settings management — **everything hot-reloaded**, no restarts.
+- Library, GPU and settings management — **everything hot-reloaded**, no restarts:
+  changing GPU workers never interrupts a running encode.
+- **Quiet hours** — a daily time range during which no new job starts (running ones
+  finish). Scan progress, next run and last result per library.
 - Interactive API docs at `/api/docs`.
 
 ## How it works
@@ -176,6 +186,7 @@ Migrations are applied automatically at startup. Back up first (see [Backups](#b
 | Variable | Default | Description |
 |---|---|---|
 | `HTTP_PORT` | `8080` | Port the web UI is published on |
+| `TZ` | `Etc/UTC` | Time zone of the scan schedules and quiet hours, e.g. `Europe/Paris` |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `transcoder` / `change_me` / `transcoder` | Database credentials — **change the password** |
 | `MEDIA_ROOT` | `/srv/storage` | Common parent of all your libraries, mounted **at the same absolute path** in the container, so you can add libraries from the UI without editing the compose file |
 | `SANDBOX_ROOT` | `/srv/storage/_transcoder_sandbox` | Where `make_sample_set.sh` builds the burn-in sample |
@@ -260,8 +271,14 @@ confirmation) — your media libraries are never touched.
 
 - **Trash location** — the default trash is `data/trash`, which is usually on a different
   filesystem than your media. Point it (**GPU & Settings**) to a folder on the same
-  filesystem, e.g. `${MEDIA_ROOT}/.transcodarr/trash`, so replacements are instant renames
-  instead of cross-device copies.
+  filesystem, e.g. `${MEDIA_ROOT}/.transcodarr/trash`, so replacements are instant hard
+  links and renames instead of verified copies.
+- **History size** — for successful jobs, the FFmpeg command, validation report and
+  diagnostics expire with the logs (`log_retention_days`). Sizes, gains and failures are
+  kept for the statistics.
+- **After updating to 0.12** — the migration drops data that was stored but never read.
+  To give the space back to the disk, stop the app once and run
+  `docker compose exec db sh -c 'psql -U $POSTGRES_USER $POSTGRES_DB -c "VACUUM (FULL, ANALYZE) media_files" -c "VACUUM (FULL, ANALYZE) jobs"'`.
 - **Temp files** — encodes go to `<file dir>/.transcoder_tmp/` (same filesystem → atomic
   rename). A central temp dir is only used when it's verifiably on the same filesystem.
 - **Crash safety** — a brutal `docker compose down` mid-encode leaves originals untouched;
@@ -306,8 +323,9 @@ while it's being encoded is never overwritten by the stale encode.
 <details>
 <summary><b>How do I roll back a file?</b></summary>
 
-Originals sit in the trash folder as plain files until the retention period expires. Move
-the file back over the encoded one.
+Open the job in the history and restore the original: it is possible until the trash
+retention period expires. Originals are plain files in the trash folder, so you can also
+move one back by hand.
 </details>
 
 ## Development
@@ -326,7 +344,7 @@ DB-backed pipeline test (claim → encode → validate → replace), recovery sc
 **Stack:** FastAPI · SQLAlchemy 2 (async) · PostgreSQL 16 · Alembic · asyncio workers
 claiming jobs with `SELECT … FOR UPDATE SKIP LOCKED` · APScheduler for scan schedules ·
 WebSockets for live progress and logs · React 18 + Vite + Tailwind + shadcn/ui ·
-`jellyfin-ffmpeg`, `dovi_tool`, `mkvtoolnix`.
+`jellyfin-ffmpeg`, `mkvtoolnix`.
 
 Design decisions and their rationale are journaled in [DECISIONS.md](DECISIONS.md).
 Note that code comments and `DECISIONS.md` are written in French.
@@ -340,7 +358,6 @@ diagnostic panel output (FFmpeg command, failure cause and logs) and your GPU mo
 ## Acknowledgements
 
 Built on the shoulders of [jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg),
-[dovi_tool](https://github.com/quietvoid/dovi_tool),
 [MKVToolNix](https://mkvtoolnix.download/) and
 [libplacebo](https://code.videolan.org/videolan/libplacebo).
 

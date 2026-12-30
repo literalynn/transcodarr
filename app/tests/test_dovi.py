@@ -9,9 +9,8 @@ import pytest
 from transcoder.core.dovi import (
     DvCapabilities,
     TreatmentAction,
-    default_hdr10_metadata,
-    l6_to_hdr10,
     plan_treatment,
+    resolve_output_hdr10_metadata,
 )
 from transcoder.core.probe import parse_probe
 from transcoder.enums import DvPolicy, HdrFormat, HdrPolicy
@@ -230,49 +229,10 @@ def test_tonemap_without_libplacebo_skips() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Métadonnées L6 → HDR10 (§5.3.1)
+# Métadonnées HDR10 de sortie (§5.3.1)
 # ---------------------------------------------------------------------------
-def test_l6_conversion() -> None:
-    meta = l6_to_hdr10(
-        {
-            "max_display_mastering_luminance": 4000,
-            "min_display_mastering_luminance": 50,
-            "max_content_light_level": 1200,
-            "max_frame_average_light_level": 350,
-        }
-    )
-    assert meta is not None
-    assert meta.source == "rpu_l6"
-    assert meta.mastering.max_luminance == 4000.0
-    assert meta.mastering.min_luminance == 0.005
-    assert meta.content_light.max_cll == 1200
-    assert meta.content_light.max_fall == 350
-    # Primaires : défaut sûr P3-D65
-    assert abs(meta.mastering.red_x - 0.680) < 1e-9
-
-
-def test_l6_zero_fields_fall_back_to_safe_defaults() -> None:
-    meta = l6_to_hdr10(
-        {
-            "max_display_mastering_luminance": 1000,
-            "min_display_mastering_luminance": 0,
-            "max_content_light_level": 0,
-            "max_frame_average_light_level": 0,
-        }
-    )
-    assert meta is not None
-    assert meta.mastering.min_luminance == 0.0001
-    assert meta.content_light.max_cll == 1000
-    assert meta.content_light.max_fall == 400
-
-
-def test_l6_unusable_returns_none() -> None:
-    assert l6_to_hdr10({}) is None
-    assert l6_to_hdr10({"max_display_mastering_luminance": 0}) is None
-
-
 def test_default_metadata_is_safe() -> None:
-    meta = default_hdr10_metadata()
+    meta = resolve_output_hdr10_metadata(_probe())
     assert meta.source == "default"
     assert meta.mastering.max_luminance == 1000.0
     assert meta.mastering.min_luminance == 0.0001

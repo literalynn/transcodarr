@@ -90,13 +90,11 @@ async def test_detect_capabilities_all_missing(tmp_path: Path) -> None:
     caps = await detect_capabilities(
         ffmpeg_path=str(tmp_path / "absent-ffmpeg"),
         ffprobe_path=str(tmp_path / "absent-ffprobe"),
-        dovi_tool_path=str(tmp_path / "absent-dovi"),
         mkvpropedit_path=str(tmp_path / "absent-mkvpropedit"),
         gpus=[GpuConfig(id=1, name="x", drm_node="/dev/dri/renderD128", api=GpuApi.QSV)],
     )
     assert not caps.ffmpeg_ok
     assert not caps.libplacebo_dv
-    assert not caps.dovi_tool_ok
     # Sans ffmpeg, aucun test GPU n'est tenté
     assert caps.gpus == []
     # Le refus du P5 découle des capacités
@@ -120,14 +118,12 @@ sys.exit(0)
     caps = await detect_capabilities(
         ffmpeg_path=ffmpeg,
         ffprobe_path=ok_bin,
-        dovi_tool_path=ok_bin,
         mkvpropedit_path=ok_bin,
         gpus=[GpuConfig(id=1, name="Arc", drm_node="/dev/dri/renderD128", api=GpuApi.QSV)],
     )
     assert caps.ffmpeg_ok
     assert caps.ffmpeg_version == "7.0-test"
     assert caps.libplacebo_dv
-    assert caps.dovi_tool_ok
     assert caps.mkvpropedit_ok
     assert len(caps.gpus) == 1
     gpu = caps.gpus[0]

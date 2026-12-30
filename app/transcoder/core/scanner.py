@@ -18,13 +18,12 @@ import decimal
 import fnmatch
 import logging
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer
 
 from transcoder import TOOL_ID
 from transcoder.core.audio import AudioTarget, gain_hopeless
@@ -34,7 +33,6 @@ from transcoder.core.dovi import DvCapabilities, TreatmentAction, TreatmentPlan,
 from transcoder.core.failures import FailureCategory
 from transcoder.core.preflight import predict_gain
 from transcoder.core.probe import MediaProbe, ProbeError, probe_file
-from transcoder.core.replace import TMP_DIR_NAME
 from transcoder.core.rules import NoRuleError, parse_transcoder_tag, resolve_rule
 from transcoder.enums import HdrFormat, MediaStatus, MediaType
 from transcoder.models import BitrateRule, Library, MediaFile
@@ -145,11 +143,15 @@ def decide_status(facts: FileFacts) -> Decision:
             if tool_id == TOOL_ID:
                 if tag_hash == facts.rule_hash:
                     return Decision(MediaStatus.DONE, "déjà traité, config inchangée")
-                return Decision(
-                    MediaStatus.QUEUED,
-                    "règle modifiée depuis le dernier traitement : re-traitement",
-                    rule_changed=True,
-                )
+                # Sans gain ou en échec avec la nouvelle règle : le tag garde
+                # l'ancien hash, les branches ci-dessous évitent de relancer le
+                # même job à chaque scan (prod : 8 épisodes par nuit)
+                if facts.existing_status not in (MediaStatus.FAILED, MediaStatus.SKIPPED_NO_GAIN):
+                    return Decision(
+                        MediaStatus.QUEUED,
+                        "règle modifiée depuis le dernier traitement : re-traitement",
+                        rule_changed=True,
+                    )
 
     # Pas de tag : jamais traité par cette app (ou tag illisible)
     if facts.existing_status is MediaStatus.FAILED:
@@ -258,7 +260,7 @@ def file_matches_filters(
 
 
 def added_date(
-    st: os.stat_result, jellyfin_date: datetime.datetime | None
+    st: os.stat_result | FileStat, jellyfin_date: datetime.datetime | None
 ) -> datetime.datetime:
     """Date d'ajout : Jellyfin DateCreated > btime > mtime.
 
@@ -275,15 +277,46 @@ def added_date(
     return datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc)
 
 
-def _walk_media_files(root: str) -> list[str]:
-    out: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        # Ne jamais descendre dans les dossiers temporaires d'encodage
-        dirnames[:] = [d for d in dirnames if d != TMP_DIR_NAME and not d.startswith(".")]
-        for name in filenames:
-            if not name.startswith("."):
-                out.append(os.path.join(dirpath, name))
-    return sorted(out)
+class FileStat(NamedTuple):
+    """Taille et dates d'un fichier (mêmes noms qu'os.stat_result, 4 fois plus léger)."""
+
+    st_size: int
+    st_mtime: float
+    st_ctime: float
+
+
+def _walk_media_files(
+    root: str, accept: Callable[[str], bool], on_count: Callable[[int], None]
+) -> dict[str, FileStat]:
+    """Fichiers retenus par `accept`, avec leur taille et leurs dates.
+
+    En NFS la liste d'un dossier apporte déjà les attributs de ses fichiers : les
+    lire aussitôt évite une requête par fichier (490 000 par nuit en prod)."""
+    found: dict[str, FileStat] = {}
+    stack = [root]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                entries = list(it)
+        except OSError as exc:
+            # Ses fiches seront vérifiées une à une, jamais supprimées pour autant
+            logger.warning("Scan : dossier illisible (%s)", exc)
+            continue
+        for entry in entries:
+            # Fichiers cachés, dossiers temporaires d'encodage (.transcoder_tmp)
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_dir():
+                    if not entry.is_symlink():
+                        stack.append(entry.path)
+                elif accept(entry.path):
+                    st = entry.stat()
+                    found[entry.path] = FileStat(st.st_size, st.st_mtime, st.st_ctime)
+            except OSError as exc:
+                logger.warning("Scan : fichier illisible (%s)", exc)
+        on_count(len(found))
+    return found
 
 
 def estimate_gain_bytes(
@@ -312,8 +345,11 @@ def effective_video_bitrate_kbps(
 # ---------------------------------------------------------------------------
 # Scan d'une bibliothèque
 # ---------------------------------------------------------------------------
-ProgressCallback = Callable[[int, int], Awaitable[None]]
+# (étape « listing » ou « checking », fichiers vus, total attendu) ; appelé aussi
+# depuis le thread du parcours
+ProgressCallback = Callable[[str, int, int], None]
 
+_BATCH = 500
 _COMMIT_EVERY = 200
 
 
@@ -328,10 +364,12 @@ async def scan_library(
 ) -> ScanResult:
     """Scan incrémental d'une bibliothèque.
 
-    Sur une grosse bibliothèque (des dizaines de milliers de fichiers), la
-    sonde prend des heures : commit PAR LOTS (_COMMIT_EVERY fichiers) pour
-    que l'état soit visible dans l'UI au fil de l'eau, progression loggée
-    et remontée via on_progress. Le commit final reste à l'appelant.
+    1. Parcours du disque en une passe (noms, tailles, dates), dans un thread.
+    2. Fiches connues, par lots de _BATCH : seuls les fichiers modifiés sont sondés.
+    3. Fichiers restants : nouveaux, sondés un à un.
+
+    Commit par lots : l'état est visible dans l'UI au fil de l'eau. Le commit
+    final reste à l'appelant.
 
     Accès disque toujours dans un thread : sur la boucle asyncio, un NFS lent
     ou coupé figeait l'API et les workers (prod, 22-25/12/2026)."""
@@ -350,76 +388,57 @@ async def scan_library(
         .scalars()
         .all()
     )
-    # Parcours AVANT la lecture des fiches : un job peut finir pendant ce temps
-    # et renommer sa fiche (.flac → .opus), elle serait lue périmée
-    all_paths = await asyncio.to_thread(_walk_media_files, library.path)
-    # Par lots et sans `probe` (jamais lu ici) : 390 000 fiches chargées d'un
-    # bloc figeaient aussi la boucle
-    rows = await session.stream_scalars(
-        select(MediaFile)
-        .where(MediaFile.library_id == library.id)
-        .options(defer(MediaFile.probe))
-        .execution_options(yield_per=500)
+    known = (
+        await session.scalar(
+            select(func.count()).select_from(MediaFile).where(MediaFile.library_id == library.id)
+        )
+    ) or 0
+    # Le parcours peut durer : pas de transaction ouverte pendant ce temps
+    await session.commit()
+
+    def report(phase: str, done: int, total: int) -> None:
+        if on_progress is not None:
+            on_progress(phase, done, total)
+
+    def accept(path: str) -> bool:
+        return file_matches_filters(
+            os.path.relpath(path, library.path),
+            include_extensions=library.include_extensions,
+            exclude_globs=library.exclude_globs,
+        )
+
+    files = await asyncio.to_thread(
+        _walk_media_files, library.path, accept, lambda n: report("listing", n, known)
     )
-    by_path: dict[str, MediaFile] = {m.path: m async for m in rows}
-    seen: set[str] = set()
+    if known and not files:
+        # Partage démonté : le dossier existe mais il est vide. Continuer effacerait
+        # toutes les fiches et leur historique
+        result.errors.append(
+            f"aucun fichier trouvé alors que {known} sont connus : stockage démonté ? "
+            "Rien n'a été modifié"
+        )
+        logger.error("Scan %s : %s", library.name, result.errors[-1])
+        return result
+    result.scanned = len(files)
+    total = len(files)
+    logger.info("Scan %s : %d fichiers à examiner", library.name, total)
     jf_dates = jellyfin_dates or {}
     music = library.media_type is MediaType.MUSIC
     target = AudioTarget(library.audio_codec, library.audio_container, library.audio_bitrate_kbps)
 
-    total = len(all_paths)
-    logger.info("Scan %s : %d fichiers à examiner", library.name, total)
-    processed = 0
-
-    for path in all_paths:
-        processed += 1
-        if processed % _COMMIT_EVERY == 0:
-            await session.commit()
-            logger.info(
-                "Scan %s : %d/%d fichiers examinés (%d en queue)",
-                library.name,
-                processed,
-                total,
-                result.queued,
-            )
-            if on_progress is not None:
-                await on_progress(processed, total)
-        rel = os.path.relpath(path, library.path)
-        if not file_matches_filters(
-            rel,
-            include_extensions=library.include_extensions,
-            exclude_globs=library.exclude_globs,
-        ):
-            continue
-        result.scanned += 1
-        seen.add(path)
-        try:
-            st = await asyncio.to_thread(os.stat, path)
-        except OSError as exc:
-            result.errors.append(f"{path} : stat impossible ({exc})")
-            continue
-
+    async def examine(
+        path: str, st: os.stat_result | FileStat, mf: MediaFile | None, *, unchanged: bool
+    ) -> None:
+        """Sonde si nécessaire, décide du statut et met la fiche à jour."""
         mtime = datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc)
         ctime = datetime.datetime.fromtimestamp(st.st_ctime, tz=datetime.timezone.utc)
         added = added_date(st, jf_dates.get(path))
         date_ok = library.date_filter_after is None or added > library.date_filter_after
-
-        mf = by_path.get(path)
         file_changed = (
             mf is not None
             and mf.size_bytes is not None
             and mf.mtime is not None
-            and (
-                mf.size_bytes != st.st_size
-                or abs(mf.mtime.timestamp() - st.st_mtime) >= 1.0
-            )
-        )
-        unchanged = (
-            mf is not None
-            and mf.size_bytes == st.st_size
-            and mf.mtime is not None
-            and abs(mf.mtime.timestamp() - st.st_mtime) < 1.0
-            and (mf.audio_codec if music else mf.video_codec) is not None
+            and not _same_file(mf, st)
         )
 
         # --- Sonde (incrémentale §5.1) -------------------------------------
@@ -439,7 +458,6 @@ async def scan_library(
                 if mf is None:
                     mf = MediaFile(library_id=library.id, path=path)
                     session.add(mf)
-                    by_path[path] = mf
                 mf.size_bytes = st.st_size
                 mf.mtime = mtime
                 mf.ctime = ctime
@@ -448,11 +466,10 @@ async def scan_library(
                     EMPTY_FILE_ERROR if st.st_size == 0 else f"sonde ffprobe impossible : {exc}"
                 )
                 mf.failure_category = FailureCategory.SOURCE_UNREADABLE.value
-                continue
+                return
             if mf is None:
                 mf = MediaFile(library_id=library.id, path=path)
                 session.add(mf)
-                by_path[path] = mf
                 result.new += 1
             else:
                 result.updated += 1
@@ -544,27 +561,60 @@ async def scan_library(
                 src_kbps, target_kbps, probe.duration_s
             )
 
-    # --- Fichiers disparus ----------------------------------------------------
-    for path, mf in by_path.items():
-        if path in seen or mf.status is MediaStatus.PROCESSING:
-            continue
-        if file_matches_filters(
-            os.path.relpath(path, library.path),
-            include_extensions=library.include_extensions,
-            exclude_globs=library.exclude_globs,
-        ):
-            # Absent du parcours ≠ disparu : renommé par un job entre-temps, ou
-            # dossier illisible (os.walk ignore les erreurs NFS)
-            try:
-                await asyncio.to_thread(os.stat, path)
+    # --- Fiches connues ---------------------------------------------------------
+    # Lues APRÈS le parcours : un job peut finir pendant celui-ci et renommer sa
+    # fiche (.flac → .opus)
+    done, last_id = 0, 0
+    while True:
+        rows = (
+            await session.scalars(
+                select(MediaFile)
+                .where(MediaFile.library_id == library.id, MediaFile.id > last_id)
+                .order_by(MediaFile.id)
+                .limit(_BATCH)
+            )
+        ).all()
+        if not rows:
+            break
+        last_id = rows[-1].id
+        for mf in rows:
+            path = mf.path
+            seen = files.pop(path, None)
+            if mf.status is MediaStatus.PROCESSING:
                 continue
+            probed = (mf.audio_codec if music else mf.video_codec) is not None
+            if seen is not None and probed and _same_file(mf, seen):
+                await examine(path, seen, mf, unchanged=True)
+                continue
+            # Modifié, jamais sondé ou absent du parcours. Absent ≠ disparu :
+            # renommé par un job entre-temps, ou dossier illisible
+            try:
+                st = await asyncio.to_thread(os.stat, path) if accept(path) else None
             except (FileNotFoundError, NotADirectoryError):
-                pass
+                st = None
             except OSError as exc:
                 result.errors.append(f"{path} : stat impossible ({exc})")
                 continue
-        await session.delete(mf)
-        result.removed += 1
+            if st is None:
+                await session.delete(mf)
+                result.removed += 1
+            elif seen is not None:
+                await examine(path, st, mf, unchanged=probed and _same_file(mf, st))
+        await session.commit()
+        done += len(rows)
+        report("checking", min(done, total), total)
+
+    # --- Nouveaux fichiers --------------------------------------------------------
+    logger.info("Scan %s : %d nouveau(x) fichier(s) à sonder", library.name, len(files))
+    for n, path in enumerate(sorted(files), start=1):
+        try:
+            new_st = await asyncio.to_thread(os.stat, path)
+        except OSError:
+            continue  # renommé ou supprimé (job, *arr) depuis le parcours
+        await examine(path, new_st, None, unchanged=False)
+        if n % _COMMIT_EVERY == 0:
+            await session.commit()
+            report("checking", total - len(files) + n, total)
 
     logger.info(
         "Scan %s : %d fichiers, %d nouveaux, %d en queue (%d re-queue config), "
@@ -582,10 +632,18 @@ async def scan_library(
     return result
 
 
+def _same_file(mf: MediaFile, st: os.stat_result | FileStat) -> bool:
+    return (
+        mf.size_bytes == st.st_size
+        and mf.mtime is not None
+        and abs(mf.mtime.timestamp() - st.st_mtime) < 1.0
+    )
+
+
 def _apply_probe(
     mf: MediaFile,
     probe: MediaProbe,
-    st: os.stat_result,
+    st: os.stat_result | FileStat,
     mtime: datetime.datetime,
     ctime: datetime.datetime,
     added: datetime.datetime,
@@ -620,7 +678,6 @@ def _apply_probe(
     mf.audio_bitrate_kbps = probe.audio_bitrate_kbps
     mf.audio_streams = probe.audio_streams
     mf.subtitle_streams = probe.subtitle_streams
-    mf.probe = probe.raw or None
     mf.transcoder_tag = probe.transcoder_tag
 
 

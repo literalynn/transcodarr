@@ -11,11 +11,9 @@ RUN npm run build
 # =============================================================================
 # Étape 2 — image d'exécution : Debian 12 + Python 3.12 + jellyfin-ffmpeg
 #            + drivers Intel (QSV/VAAPI) + Vulkan ANV (libplacebo/DV P5)
-#            + dovi_tool + mkvtoolnix (mkvpropedit)
+#            + mkvtoolnix (mkvpropedit)
 # =============================================================================
 FROM python:3.12-slim-bookworm
-
-ARG DOVI_TOOL_VERSION=2.1.2
 
 # Dépôt jellyfin (jellyfin-ffmpeg) + composants non-free Debian
 # (intel-media-va-driver-non-free requis pour l'encodage sur Arc).
@@ -46,7 +44,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         intel-media-va-driver-non-free \
         mesa-vulkan-drivers \
         vainfo \
-        intel-gpu-tools \
         mkvtoolnix \
     && for pkg in libvpl2 libmfx-gen1.2 libmfx1 intel-opencl-icd; do \
          apt-get install -y --no-install-recommends "$pkg" \
@@ -55,16 +52,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get purge -y gnupg \
     && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/*
-
-# dovi_tool (extraction RPU / export L6, §5.3.1)
-# L'archive de release contient un unique membre « ./dovi_tool » : extraction
-# sans nom de membre (un `tar -x … dovi_tool` échouerait sur le préfixe ./)
-RUN curl -fsSL -o /tmp/dovi_tool.tar.gz \
-        "https://github.com/quietvoid/dovi_tool/releases/download/${DOVI_TOOL_VERSION}/dovi_tool-${DOVI_TOOL_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
-    && tar -xzf /tmp/dovi_tool.tar.gz -C /usr/local/bin \
-    && chmod +x /usr/local/bin/dovi_tool \
-    && test -x /usr/local/bin/dovi_tool \
-    && rm /tmp/dovi_tool.tar.gz
 
 WORKDIR /srv/app
 

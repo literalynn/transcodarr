@@ -642,3 +642,42 @@ spécial) dont l'audio saute de 269 s — mkvmerge n'y voit que 3 pistes sur 9.
   avec les mêmes moyennes.
 - **Fiabilité** : retrait d'un comptage distinct jamais utilisé (1,3 s → 0,2 s
   pour cette requête).
+
+## 2026-12-30 — Serveurs allégés (0.12.0)
+
+- **Un seul passage disque par scan** : le parcours lit taille et date de chaque
+  fichier en même temps que son nom (gratuit sur NFS, mesuré), au lieu d'une
+  seconde requête par fichier. Environ 490 000 requêtes de moins par nuit ; la
+  seconde passe de Musique durait 81 min. Sauter les dossiers dont la date n'a
+  pas changé a été écarté : sur mergerfs, la date affichée vient d'un seul des
+  disques, un ajout peut passer inaperçu.
+- **Données jamais relues supprimées** : sonde ffprobe brute par fichier (1,4 Go),
+  instantanés de progression (1,27 M lignes), fin du log des encodages réussis
+  (double du fichier). Commande, bilan et diagnostic des réussites expirent avec
+  leurs logs.
+- **Index couvrants** : les statistiques se lisent dans deux index au lieu de
+  parcourir les tables (~730 Mo lus à chaque rechargement). Postgres reçoit des
+  réglages adaptés à un SSD.
+- **Workers réveillés** au lieu d'interroger la base toutes les 5 s : une action
+  de l'API les réveille, avec une vérification toutes les 30 s en secours.
+- **L'original ne quitte jamais sa place** avant que son remplaçant soit complet :
+  lien dur en corbeille, puis renommage atomique par-dessus. Avant, il partait
+  d'abord en corbeille et une coupure à cet instant laissait le fichier absent.
+- **Partage démonté** : une bibliothèque connue où le scan ne trouve plus aucun
+  fichier arrête le scan. Avant, toutes ses fiches étaient supprimées.
+- **Réglages GPU** : les modifier annulait la tâche des encodages en cours sans
+  arrêter FFmpeg. Les anciens workers finissent maintenant leur fichier.
+- **Relecture après commit** : le planificateur et les workers relisaient la base
+  avant l'enregistrement de la modification, donc un nouvel horaire de scan ou
+  nombre de workers n'était pris en compte qu'au redémarrage.
+- **Erreur de lecture en cours d'encodage** : FFmpeg rend 0 quand la source
+  devient illisible (coupure NFS). Le job est maintenant en échec réessayable.
+- **Encore « sans gain » après un changement de règle** : le fichier garde son
+  ancien tag et repartait en file à chaque scan (8 épisodes, chaque nuit).
+- **dovi_tool retiré** (remplace l'arbitrage 1 sur ce point) : la version embarquée
+  n'a pas d'export du niveau 6, la commande échouait toujours après avoir lu le
+  film entier. Valeurs de sortie : source, sinon défauts sûrs, comme en pratique
+  depuis le début.
+- **Interface plus légère** : 875 Ko de JavaScript sur chaque page, ramenés à
+  ~400 Ko, graphiques chargés après ; réponses compressées ; une seule liaison
+  temps réel, et rien n'est rechargé dans un onglet caché.

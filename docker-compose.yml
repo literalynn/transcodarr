@@ -2,6 +2,12 @@
 services:
   db:
     image: postgres:16
+    # The defaults assume a hard disk and 128 MB of memory: with a large library the dashboard
+    # then reads whole tables at each refresh
+    command: >-
+      postgres -c shared_buffers=256MB -c effective_cache_size=2GB -c work_mem=16MB
+      -c maintenance_work_mem=256MB -c random_page_cost=1.1 -c jit=off -c wal_compression=on
+    shm_size: 256mb
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -23,9 +29,6 @@ services:
         condition: service_healthy
     # Never root: uid/gid of the user that owns your media
     user: "${PUID}:${PGID}"
-    # PERFMON: required by intel_gpu_top (dashboard GPU usage)
-    cap_add:
-      - PERFMON
     # Numeric GID of the HOST render group (the name doesn't exist in the container)
     group_add:
       - "${RENDER_GID}"
@@ -38,6 +41,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_HOST: db
+      TZ: ${TZ:-Etc/UTC}
       HTTP_PORT: 8080
       MEDIA_ROOT: ${MEDIA_ROOT}
       SANDBOX_ROOT: ${SANDBOX_ROOT}

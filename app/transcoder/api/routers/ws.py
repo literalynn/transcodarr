@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from transcoder.api.routers.jobs import read_log
 from transcoder.core.runner import LOG_TAIL_LINES
 from transcoder.db import session_scope
 from transcoder.events import event_bus
@@ -50,11 +50,7 @@ async def ws_job_log(websocket: WebSocket, job_id: int) -> None:
         async with session_scope() as session:
             job = await session.get(Job, job_id)
             if job is not None:
-                if job.log_path and os.path.exists(job.log_path):
-                    with open(job.log_path, encoding="utf-8", errors="replace") as fh:
-                        backlog = fh.read().splitlines()[-LOG_TAIL_LINES:]
-                elif job.log_tail:
-                    backlog = job.log_tail.splitlines()
+                backlog = (await read_log(job)).splitlines()[-LOG_TAIL_LINES:]
         await websocket.send_json({"type": "backlog", "lines": backlog})
 
         while True:

@@ -10,11 +10,19 @@ import {
   Copy,
   MinusCircle,
   RotateCcw,
+  Undo2,
   XCircle,
   Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import type { JobDetail, JobDiagnostics, PreflightCheck, ValidationCheck } from "@/api/client";
+import {
+  errorDetail,
+  type JobDetail,
+  type JobDiagnostics,
+  type MediaFileDetail,
+  type PreflightCheck,
+  type ValidationCheck,
+} from "@/api/client";
 import {
   useFileAction,
   useFileDetail,
@@ -22,10 +30,13 @@ import {
   useJobDetail,
   useLibraries,
 } from "@/api/hooks";
+import { CancelJobButton } from "@/components/CancelJobButton";
 import { JobLogViewer } from "@/components/JobLogViewer";
 import { Badge, StatusBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ConfirmButton } from "@/components/ui/confirm";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { QueryBody } from "@/components/ui/query-state";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AttemptBadge, FailureBadge, StrategyBadge } from "@/components/diagnostics/badges";
 import { DECISION_LABELS, failureMeta, strategyMeta } from "@/lib/failures";
@@ -441,6 +452,37 @@ function AttemptsTab({
   );
 }
 
+/** Fichier jamais tenté : ce que le scan en sait. */
+function FileSummary({ file }: { file: MediaFileDetail }) {
+  const t = useT();
+  const rows: [string, string][] = [
+    ["Taille", formatBytes(file.size_bytes)],
+    ["Codec", file.video_codec ?? file.audio_codec ?? "—"],
+    ["Résolution", file.resolution_bucket ?? "—"],
+    ["Bitrate", formatBitrate(file.video_bitrate_kbps ?? file.audio_bitrate_kbps)],
+    ["Gain estimé", formatBytes(file.estimated_gain_bytes)],
+  ];
+  return (
+    <div className="space-y-3">
+      <DialogTitle className="mb-1 break-all pr-8 font-mono text-sm">{basename(file.path)}</DialogTitle>
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <StatusBadge status={file.status} />
+        <span className="break-all font-mono text-[11px]">{file.path}</span>
+      </div>
+      <dl className="space-y-1 rounded-md border bg-card p-3 font-mono text-xs">
+        {rows.map(([label, value]) => (
+          <div key={label} className="flex justify-between gap-3">
+            <dt className="text-muted-foreground">{t(label)}</dt>
+            <dd>{value}</dd>
+          </div>
+        ))}
+      </dl>
+      {file.last_error && <p className="text-sm text-muted-foreground">{file.last_error}</p>}
+      <p className="text-sm text-muted-foreground">{t("Aucune tentative enregistrée pour ce fichier.")}</p>
+    </div>
+  );
+}
+
 export function JobDetailDialog({
   jobId,
   fileId,
@@ -452,7 +494,8 @@ export function JobDetailDialog({
 }) {
   const t = useT();
   const [currentId, setCurrentId] = useState<number | null>(jobId);
-  const { data: fileForLatest } = useFileDetail(jobId === null && fileId ? fileId : null);
+  const latestQuery = useFileDetail(jobId === null && fileId ? fileId : null);
+  const { data: fileForLatest } = latestQuery;
   useEffect(() => {
     setCurrentId(jobId);
   }, [jobId]);
@@ -462,7 +505,8 @@ export function JobDetailDialog({
   }, [jobId, fileForLatest]);
 
   const open = jobId !== null || Boolean(fileId);
-  const { data: job } = useJobDetail(currentId);
+  const jobQuery = useJobDetail(currentId);
+  const { data: job } = jobQuery;
   const { data: currentFile } = useFileDetail(job?.media_file_id ?? null);
   const { data: libraries } = useLibraries();
   const jobAction = useJobAction();
@@ -472,6 +516,11 @@ export function JobDetailDialog({
   const libraryName = libraries?.find((l) => l.id === job?.library_id)?.name;
   const isActive = job ? ["queued", "running", "validating", "replacing"].includes(job.state) : false;
   const cmd = (job?.ffmpeg_cmd ?? []).join(" ");
+  const report = {
+    onSuccess: (d: { detail?: string | null }) => setActionMessage(d.detail ?? t("fait")),
+    onError: (error: unknown) =>
+      setActionMessage(errorDetail(error) ?? t("Action impossible : le serveur n'a pas répondu.")),
+  };
 
   return (
     <Dialog
@@ -479,17 +528,22 @@ export function JobDetailDialog({
       onOpenChange={(next) => {
         if (!next) {
           setActionMessage(null);
+          // Sinon le fichier suivant s'ouvrirait sur le job de celui-ci
+          setCurrentId(null);
           onClose();
         }
       }}
     >
       <DialogContent className="max-h-[92vh] max-w-5xl">
-        {!job ? (
-          <div className="py-10 text-center text-sm text-muted-foreground">
-            {fileId && fileForLatest && (fileForLatest.jobs ?? []).length === 0
-              ? t("Aucune tentative enregistrée pour ce fichier.")
-              : t("Chargement…")}
-          </div>
+        {!job && fileForLatest && (fileForLatest.jobs ?? []).length === 0 ? (
+          <FileSummary file={fileForLatest} />
+        ) : !job ? (
+          <>
+            <DialogTitle className="sr-only">{t("Détail du job")}</DialogTitle>
+            <QueryBody query={currentId === null ? latestQuery : jobQuery} className="h-64">
+              {null}
+            </QueryBody>
+          </>
         ) : (
           <div className="space-y-3">
             <div className="pr-8">
@@ -555,7 +609,7 @@ export function JobDetailDialog({
             </Tabs>
 
             <div className="flex flex-wrap items-center justify-end gap-2 border-t pt-3">
-              {actionMessage && <span className="mr-auto text-xs text-muted-foreground">{actionMessage}</span>}
+              {actionMessage && <span role="status" className="mr-auto text-xs text-muted-foreground">{actionMessage}</span>}
               {["failed", "cancelled", "skipped_no_gain"].includes(job.state) &&
                 currentFile &&
                 !["done", "queued", "processing"].includes(currentFile.status) && (
@@ -564,10 +618,7 @@ export function JobDetailDialog({
                   variant="secondary"
                   disabled={jobAction.isPending}
                   onClick={() =>
-                    jobAction.mutate(
-                      { id: job.id, action: "retry" },
-                      { onSuccess: (d) => setActionMessage(d.detail ?? t("fait")) },
-                    )
+                    jobAction.mutate({ id: job.id, action: "retry" }, report)
                   }
                 >
                   <RotateCcw className="h-3.5 w-3.5" /> {t("Relancer avec toutes les méthodes")}
@@ -583,37 +634,48 @@ export function JobDetailDialog({
                   size="sm"
                   variant="secondary"
                   onClick={() =>
-                    fileAction.mutate(
-                      { id: job.media_file_id, action: "force" },
-                      { onSuccess: (d) => setActionMessage(d.detail ?? t("fait")) },
-                    )
+                    fileAction.mutate({ id: job.media_file_id, action: "force" }, report)
                   }
                 >
                   <Zap className="h-3.5 w-3.5" /> {t("Forcer le réencodage")}
                 </Button>
               )}
-              {!isActive && (
+              {job.restorable && (
+                <ConfirmButton
+                  size="sm"
+                  variant="secondary"
+                  title={t("Restaurer l'original ?")}
+                  body={
+                    <>
+                      <p className="break-all font-mono text-xs">{basename(job.src_path ?? "")}</p>
+                      <p>
+                        {t("L'original revient de la corbeille à sa place. La version transcodée est supprimée définitivement.")}
+                      </p>
+                      <p>{t("Le fichier passe en « ignoré » : il ne sera plus réencodé.")}</p>
+                    </>
+                  }
+                  confirmLabel={t("Restaurer et supprimer la version transcodée")}
+                  onConfirm={async () => {
+                    const d = await jobAction.mutateAsync({ id: job.id, action: "restore" });
+                    setActionMessage(d.detail ?? t("fait"));
+                  }}
+                >
+                  <Undo2 className="h-3.5 w-3.5" /> {t("Restaurer l'original")}
+                </ConfirmButton>
+              )}
+              {!isActive && currentFile?.status !== "ignored" && (
                 <Button
                   size="sm"
                   variant="ghost"
                   onClick={() =>
-                    fileAction.mutate(
-                      { id: job.media_file_id, action: "ignore" },
-                      { onSuccess: (d) => setActionMessage(d.detail ?? t("fait")) },
-                    )
+                    fileAction.mutate({ id: job.media_file_id, action: "ignore" }, report)
                   }
                 >
                   <Ban className="h-3.5 w-3.5" /> {t("Ignorer ce fichier")}
                 </Button>
               )}
               {isActive && (
-                <Button
-                  size="sm"
-                  variant="destructive"
-                  onClick={() => jobAction.mutate({ id: job.id, action: "cancel" })}
-                >
-                  <XCircle className="h-3.5 w-3.5" /> {t("Annuler")}
-                </Button>
+                <CancelJobButton jobId={job.id} path={job.src_path ?? ""} variant="destructive" />
               )}
             </div>
           </div>

@@ -6,7 +6,7 @@ Vérifie, avec de vrais encodages de mire de 5 s :
 - libplacebo et son option `apply_dolbyvision` (`ffmpeg -h filter=libplacebo`) —
   sans elle, AUCUN fichier DV P5 n'est traité (§5.3.1) ;
 - la chaîne zéro-copie Vulkan→QSV/VAAPI pour le P5 (repli logiciel sinon) ;
-- dovi_tool et mkvpropedit (injection MDCV/CLL conteneur, arbitrage 1).
+- mkvpropedit (injection MDCV/CLL conteneur, arbitrage 1).
 
 Le résultat est exposé par `GET /capabilities` et consommé par la queue.
 """
@@ -95,7 +95,6 @@ class Capabilities:
     ffprobe_ok: bool
     libplacebo: bool
     libplacebo_dv: bool
-    dovi_tool_ok: bool
     mkvpropedit_ok: bool
     gpus: list[GpuCapability] = field(default_factory=list)
     # mkvmerge (même dossier que mkvpropedit) : stratégie mkvmerge_mux
@@ -115,7 +114,6 @@ class Capabilities:
             "ffprobe_ok": self.ffprobe_ok,
             "libplacebo": self.libplacebo,
             "libplacebo_dv": self.libplacebo_dv,
-            "dovi_tool_ok": self.dovi_tool_ok,
             "mkvpropedit_ok": self.mkvpropedit_ok,
             "mkvmerge_ok": self.mkvmerge_ok,
             "gpus": [g.as_dict() for g in self.gpus],
@@ -318,7 +316,6 @@ async def detect_capabilities(
     *,
     ffmpeg_path: str,
     ffprobe_path: str,
-    dovi_tool_path: str,
     mkvpropedit_path: str,
     gpus: list[GpuConfig],
 ) -> Capabilities:
@@ -340,7 +337,6 @@ async def detect_capabilities(
                 "les fichiers DV P5 seront marqués skipped_policy, jamais traités en best-effort"
             )
 
-    dovi_code, _ = await _run([dovi_tool_path, "--version"], timeout=15)
     mkv_code, _ = await _run([mkvpropedit_path, "--version"], timeout=15)
     merge_code, _ = await _run([mkvmerge_path_for(mkvpropedit_path), "--version"], timeout=15)
 
@@ -350,7 +346,6 @@ async def detect_capabilities(
         ffprobe_ok=ffprobe_ok,
         libplacebo=libplacebo,
         libplacebo_dv=libplacebo_dv,
-        dovi_tool_ok=dovi_code == 0,
         mkvpropedit_ok=mkv_code == 0,
         mkvmerge_ok=merge_code == 0,
     )

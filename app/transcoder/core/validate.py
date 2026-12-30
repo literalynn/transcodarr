@@ -784,7 +784,7 @@ async def validate_output(
     # 2 — sortie présente et non vide
     await _step("2/9 présence et taille de la sortie")
     try:
-        dst_size = os.path.getsize(dst_path)
+        dst_size = await asyncio.to_thread(os.path.getsize, dst_path)
     except OSError:
         dst_size = 0
     c2 = check_output_size(dst_size if dst_size > 0 else None)
@@ -949,7 +949,7 @@ async def validate_audio_output(
 
     await _step("2/7 présence et taille de la sortie")
     try:
-        dst_size = os.path.getsize(dst_path)
+        dst_size = await asyncio.to_thread(os.path.getsize, dst_path)
     except OSError:
         dst_size = 0
     c2 = check_output_size(dst_size or None)

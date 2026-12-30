@@ -25,9 +25,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from transcoder.core.dovi import TreatmentAction, TreatmentPlan
-from transcoder.core.probe import MediaProbe, is_legacy_timestamp_format
+from transcoder.core.probe import is_legacy_timestamp_format
 from transcoder.core.rules import ResolvedRule, build_transcoder_tag
-from transcoder.core.stream_plan import StreamAction, StreamPlan, plan_streams
+from transcoder.core.stream_plan import StreamAction, StreamPlan
 from transcoder.core.strategy import Strategy
 from transcoder.enums import Codec, Container, GpuApi
 
@@ -331,38 +331,3 @@ def build_ffmpeg_cmd(params: BuildParams) -> list[str]:
         params.dst_path,
     ]
     return cmd
-
-
-def build_cmd_for(
-    *,
-    ffmpeg_path: str,
-    probe: MediaProbe,
-    rule: ResolvedRule,
-    container: Container,
-    plan: TreatmentPlan,
-    gpu_api: GpuApi,
-    drm_node: str,
-    dst_path: str,
-    p5_zero_copy: bool = False,
-    strategy: Strategy = Strategy.STANDARD,
-) -> list[str]:
-    """Raccourci : assemble BuildParams depuis une sonde et construit la commande."""
-    return build_ffmpeg_cmd(
-        BuildParams(
-            ffmpeg_path=ffmpeg_path,
-            src_path=probe.path,
-            dst_path=dst_path,
-            gpu_api=gpu_api,
-            drm_node=drm_node,
-            rule=rule,
-            container=container,
-            plan=plan,
-            src_bit_depth=probe.bit_depth,
-            stream_plan=plan_streams(
-                probe.raw.get("streams") or [], container=container, strategy=strategy
-            ),
-            p5_zero_copy=p5_zero_copy,
-            strategy=strategy,
-            input_format=probe.format_name,
-        )
-    )

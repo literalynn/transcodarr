@@ -139,10 +139,6 @@ def is_transient(category: FailureCategory) -> bool:
     return category in _TRANSIENT
 
 
-def has_fallback(category: FailureCategory) -> bool:
-    return category in _FALLBACKS
-
-
 def next_strategy(
     category: FailureCategory,
     tried: Iterable[Strategy | str],

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from transcoder.core.dovi import default_hdr10_metadata
+from transcoder.core.dovi import Hdr10Metadata
+from transcoder.core.probe import DEFAULT_CONTENT_LIGHT, DEFAULT_MASTERING_DISPLAY
 from transcoder.core.replace import (
     DiskSpaceError,
     ReplaceError,
@@ -179,12 +181,84 @@ def test_restore_from_trash(tmp_path: Path) -> None:
         container=Container.MKV,
     )
     assert result.trashed_path is not None
-    # Rollback refuse d'écraser le fichier transcodé en place
-    with pytest.raises(ReplaceError):
-        restore_from_trash(result.trashed_path, str(src))
-    src.unlink()
-    restore_from_trash(result.trashed_path, str(src))
+    restore_from_trash(result.trashed_path, str(src), result.final_path)
     assert src.read_bytes() == b"O" * 1000
+    assert not Path(result.trashed_path).parent.exists()
+
+
+def test_restore_removes_transcoded_version_but_no_other_file(tmp_path: Path) -> None:
+    src = _make_src(tmp_path, "Musique/a.flac")
+    result = replace_original(
+        src_path=str(src), tmp_path=str(_make_tmp_out(src)), job_id=7,
+        trash_dir=str(tmp_path / "trash"), immediate_delete=False, container=Container.MKV,
+    )
+    assert result.trashed_path is not None
+    src.write_bytes(b"autre")  # un *arr a remis un fichier à cette place
+    with pytest.raises(ReplaceError):
+        restore_from_trash(result.trashed_path, str(src), result.final_path)
+    assert src.read_bytes() == b"autre" and Path(result.final_path).exists()
+    src.unlink()
+    restore_from_trash(result.trashed_path, str(src), result.final_path)
+    assert src.read_bytes() == b"O" * 1000
+    assert not Path(result.final_path).exists()
+
+
+@pytest.mark.parametrize("hardlinks", [True, False])
+@pytest.mark.parametrize("name", ["Films/film.mkv", "Films/film.avi"])
+def test_original_never_missing_when_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, hardlinks: bool
+) -> None:
+    """À chaque étape du remplacement, l'original ou son remplaçant complet est
+    dans le dossier : l'original partait en corbeille avant l'arrivée du nouveau."""
+    src = _make_src(tmp_path, name)
+    out = _make_tmp_out(src)
+    final = src.with_suffix(".mkv")
+    seen: list[bytes] = []
+
+    def check() -> None:
+        present = [p.read_bytes() for p in {src, final} if p.exists()]
+        assert present and set(present) <= {b"O" * 1000, b"N" * 400}
+        seen.append(present[0])
+
+    for op in ("link", "rename", "unlink"):
+        real = getattr(os, op)
+
+        def spy(*args: str, _real: Any = real, _op: str = op, **kw: Any) -> None:
+            check()
+            if _op == "link" and not hardlinks:
+                raise OSError("liens durs refusés")
+            _real(*args, **kw)
+            check()
+
+        monkeypatch.setattr(os, op, spy)
+    result = replace_original(
+        src_path=str(src), tmp_path=str(out), job_id=1, trash_dir=str(tmp_path / "trash"),
+        immediate_delete=False, container=Container.MKV,
+    )
+    assert seen
+    assert final.read_bytes() == b"N" * 400 and not out.exists()
+    assert result.trashed_path is not None
+    assert Path(result.trashed_path).read_bytes() == b"O" * 1000
+
+
+def test_replace_refuses_target_that_appeared_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """x.flac et x.mp3 convertis en même temps visent le même x.opus."""
+    src = _make_src(tmp_path, "Films/film.avi")
+    out = _make_tmp_out(src)
+    final = src.with_suffix(".mkv")
+    final.write_bytes(b"autre")
+    real_exists = os.path.exists
+    monkeypatch.setattr(os.path, "exists", lambda p: str(p) != str(final) and real_exists(p))
+    with pytest.raises(ReplaceError):
+        replace_original(
+            src_path=str(src), tmp_path=str(out), job_id=1, trash_dir=str(tmp_path / "trash"),
+            immediate_delete=False, container=Container.MKV,
+        )
+    assert final.read_bytes() == b"autre"
+    assert src.read_bytes() == b"O" * 1000
+    assert not list((tmp_path / "trash").rglob("*.avi"))
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +304,7 @@ def test_purge_orphan_tmp(tmp_path: Path) -> None:
 # mkvpropedit (arbitrage 1) — arguments purs
 # ---------------------------------------------------------------------------
 def test_mkvpropedit_args_defaults() -> None:
-    args = mkvpropedit_args("/x/out.mkv", default_hdr10_metadata())
+    args = mkvpropedit_args("/x/out.mkv", Hdr10Metadata(DEFAULT_MASTERING_DISPLAY, DEFAULT_CONTENT_LIGHT, "default"))
     joined = " ".join(args)
     assert args[0] == "/x/out.mkv"
     assert "--edit track:v1" in joined

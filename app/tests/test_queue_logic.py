@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import datetime
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from transcoder.core.queue import QueueManager, retry_backoff_s
 from transcoder.events import EventBus
@@ -17,7 +23,7 @@ def test_retry_backoff_progression() -> None:
     assert retry_backoff_s(0) == 300.0  # jamais négatif
 
 
-def test_release_tmp_dir_spares_folder_of_other_active_job(tmp_path: Path) -> None:
+async def test_release_tmp_dir_spares_folder_of_other_active_job(tmp_path: Path) -> None:
     album = tmp_path / "Album"
     tmp_dir = album / ".transcoder_tmp"
     tmp_dir.mkdir(parents=True)
@@ -25,17 +31,17 @@ def test_release_tmp_dir_spares_folder_of_other_active_job(tmp_path: Path) -> No
     # Piste 2 du même album en cours : son temporaire peut arriver à tout moment
     qm._active_jobs[2] = {"path": str(album / "02.flac")}
     qm._active_jobs[3] = {"path": ""}  # job pas encore préparé
-    qm._release_tmp_dir(str(album / "01.flac"))
+    await qm._release_tmp_dir(str(album / "01.flac"))
     assert tmp_dir.is_dir()
     del qm._active_jobs[2]
     (tmp_dir / "reste.opus").write_bytes(b"z")
-    qm._release_tmp_dir(str(album / "01.flac"))
+    await qm._release_tmp_dir(str(album / "01.flac"))
     assert tmp_dir.is_dir()  # non vide : conservé
     (tmp_dir / "reste.opus").unlink()
-    qm._release_tmp_dir(str(album / "01.flac"))
+    await qm._release_tmp_dir(str(album / "01.flac"))
     assert not tmp_dir.exists()
-    qm._release_tmp_dir(str(album / "01.flac"))  # déjà absent : sans erreur
-    qm._release_tmp_dir("")
+    await qm._release_tmp_dir(str(album / "01.flac"))  # déjà absent : sans erreur
+    await qm._release_tmp_dir("")
 
 
 # ---------------------------------------------------------------------------
@@ -187,3 +193,78 @@ def test_parse_drm_fdinfo() -> None:
     assert engines["video"] == 987654321
     assert engines["video-enhance"] == 0
     assert parse_drm_fdinfo("pos: 0\n") == (None, {})
+
+
+async def test_reload_lets_running_encode_finish_and_wake_is_immediate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Changer un réglage GPU annulait les encodages en cours sans arrêter FFmpeg :
+    la requête attendait leur fin et leur résultat était perdu."""
+    from types import SimpleNamespace
+
+    from transcoder.core import queue as queue_module
+
+    claimed: list[str] = []
+    finish = asyncio.Event()
+
+    class FakeQueue(QueueManager):
+        @staticmethod
+        async def _load_gpu_row(gpu_id: int) -> dict[str, Any] | None:
+            return {"enabled": True, "worker_count": 1}
+
+        async def _claim(self, *_: Any) -> Any:
+            claimed.append("claim")
+            return "job" if len(claimed) == 1 else None
+
+        async def _process(self, *_: Any) -> None:
+            await finish.wait()
+            claimed.append("fini")
+
+    @contextlib.asynccontextmanager
+    async def no_session() -> AsyncIterator[None]:
+        yield None
+
+    async def config(_: Any) -> Any:
+        return SimpleNamespace(
+            queue_paused=False, quiet_start=None, quiet_end=None, max_concurrent_jobs=8,
+            audio_workers=0,
+        )
+
+    monkeypatch.setattr(queue_module, "session_scope", no_session)
+    monkeypatch.setattr(queue_module, "load_runtime_config", config)
+    gpu = SimpleNamespace(gpu_id=1, drm_node="d", supports=lambda _: True)
+    qm = FakeQueue(SimpleNamespace(gpus=[gpu]))  # type: ignore[arg-type]
+    await qm.start()
+    try:
+        await asyncio.sleep(0.05)
+        await asyncio.wait_for(qm.reload_workers(), 1)
+        await asyncio.sleep(0.05)
+        assert claimed == ["claim", "claim"]  # le nouveau worker cherche, l'ancien encode
+        finish.set()
+        await asyncio.sleep(0.05)
+        assert claimed[-1] == "fini" and not qm._retired  # l'ancien n'a rien repris
+        qm.wake()
+        await asyncio.sleep(0.05)
+        assert claimed.count("claim") == 3
+    finally:
+        await qm.stop()
+
+
+def test_quiet_until() -> None:
+    from dataclasses import replace
+
+    from transcoder.runtime_config import config_from_values, quiet_until
+
+    def end(start: str | None, stop: str | None, now: str) -> str | None:
+        config = replace(config_from_values({}), quiet_start=start, quiet_end=stop)
+        value = quiet_until(config, datetime.datetime.fromisoformat(now).astimezone())
+        return value.strftime("%d %H:%M") if value else None
+
+    assert end(None, None, "2027-01-01T12:00") is None
+    assert end("18:00", "23:30", "2027-01-01T17:59") is None
+    assert end("18:00", "23:30", "2027-01-01T18:00") == "01 23:30"
+    assert end("18:00", "23:30", "2027-01-01T23:30") is None
+    # passe minuit
+    assert end("22:00", "07:00", "2027-01-01T22:30") == "02 07:00"
+    assert end("22:00", "07:00", "2027-01-02T06:59") == "02 07:00"
+    assert end("22:00", "07:00", "2027-01-02T07:00") is None

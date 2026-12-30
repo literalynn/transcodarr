@@ -63,6 +63,7 @@ async def create_gpu(
             libplacebo=caps.libplacebo,
         )
     )
+    await session.commit()  # les workers relisent la base dans leur propre session
     await qm.reload_workers()
     return gpu
 
@@ -91,6 +92,7 @@ async def patch_gpu(
             libplacebo=caps.libplacebo,
         )
         caps.gpus = [g for g in caps.gpus if g.gpu_id != gpu.id] + [cap]
+    await session.commit()  # les workers relisent la base dans leur propre session
     await qm.reload_workers()
     return gpu
 
@@ -108,6 +110,7 @@ async def delete_gpu(
     await session.delete(gpu)
     await session.flush()
     caps.gpus = [g for g in caps.gpus if g.gpu_id != gpu_id]
+    await session.commit()  # les workers relisent la base dans leur propre session
     await qm.reload_workers()
 
 

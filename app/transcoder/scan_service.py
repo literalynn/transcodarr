@@ -14,15 +14,16 @@ from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from sqlalchemy import select
+from sqlalchemy import null, or_, select, update
 
 from transcoder.core.dovi import DvCapabilities
 from transcoder.core.jellyfin import fetch_dates_created
 from transcoder.core.replace import purge_old_logs, purge_trash
 from transcoder.core.scanner import ScanResult, scan_library
 from transcoder.db import session_scope
+from transcoder.enums import JobState, MediaType
 from transcoder.events import event_bus
-from transcoder.models import Library
+from transcoder.models import Job, Library
 from transcoder.runtime_config import load_runtime_config
 
 logger = logging.getLogger(__name__)
@@ -31,11 +32,21 @@ logger = logging.getLogger(__name__)
 # n'apportent que des conflits d'upsert.
 _scan_lock = asyncio.Lock()
 
+# État affiché par l'UI (GET /scans), perdu au redémarrage : le scan en cours et
+# le bilan du dernier scan de chaque bibliothèque
+running: dict[str, Any] | None = None
+last_scans: dict[int, dict[str, Any]] = {}
+
+
+def _now() -> datetime.datetime:
+    return datetime.datetime.now(tz=datetime.UTC)
+
 
 async def run_scan(
     dv_caps: DvCapabilities, library_ids: list[int] | None = None
 ) -> dict[int, dict[str, Any]]:
     """Scanne les bibliothèques activées (toutes, ou celles demandées)."""
+    global running
     async with _scan_lock:
         results: dict[int, dict[str, Any]] = {}
         async with session_scope() as session:
@@ -43,19 +54,22 @@ async def run_scan(
             stmt = select(Library).where(Library.enabled.is_(True))
             if library_ids:
                 stmt = select(Library).where(Library.id.in_(library_ids))
-            library_ids_to_scan = [
-                lib.id for lib in (await session.execute(stmt)).scalars().all()
-            ]
+            libraries = (await session.execute(stmt)).scalars().all()
 
         jellyfin_dates: dict[str, datetime.datetime] = {}
-        if config.jellyfin_url and config.jellyfin_api_key:
+        # Films et épisodes seulement : inutile pour la musique
+        if (
+            config.jellyfin_url
+            and config.jellyfin_api_key
+            and any(lib.media_type is MediaType.VIDEO for lib in libraries)
+        ):
             jellyfin_dates = await fetch_dates_created(
                 config.jellyfin_url, config.jellyfin_api_key
             )
 
         # Une session/transaction PAR bibliothèque : sur 70k fichiers, une
         # transaction unique rendrait le scan invisible pendant des heures.
-        for lib_id in library_ids_to_scan:
+        for lib_id in [lib.id for lib in libraries]:
             async with session_scope() as session:
                 library = await session.get(Library, lib_id)
                 if library is None:
@@ -64,27 +78,39 @@ async def run_scan(
                     {"type": "scan_started", "library_id": library.id, "name": library.name}
                 )
 
-                async def on_progress(
-                    done: int, total: int, _lib_id: int = library.id
-                ) -> None:
-                    event_bus.publish_queue(
-                        {
-                            "type": "scan_progress",
-                            "library_id": _lib_id,
-                            "done": done,
-                            "total": total,
-                        }
-                    )
+                started = _now()
+                running = state = {
+                    "library_id": library.id, "name": library.name, "phase": "listing",
+                    "done": 0, "total": 0, "started_at": started,
+                }
 
-                result: ScanResult = await scan_library(
-                    session,
-                    library,
-                    config=config,
-                    dv_caps=dv_caps,
-                    jellyfin_dates=jellyfin_dates,
-                    on_progress=on_progress,
-                )
+                def on_progress(
+                    phase: str, done: int, total: int, state: dict[str, Any] = state
+                ) -> None:
+                    state.update(phase=phase, done=done, total=total)
+
+                try:
+                    result: ScanResult = await scan_library(
+                        session,
+                        library,
+                        config=config,
+                        dv_caps=dv_caps,
+                        jellyfin_dates=jellyfin_dates,
+                        on_progress=on_progress,
+                    )
+                finally:
+                    running = None
                 results[library.id] = result.as_dict()
+            finished = _now()
+            last_scans[lib_id] = {
+                "finished_at": finished,
+                "duration_s": (finished - started).total_seconds(),
+                "scanned": result.scanned,
+                "new": result.new,
+                "queued": result.queued,
+                "removed": result.removed,
+                "errors": len(result.errors),
+            }
             event_bus.publish_queue(
                 {
                     "type": "scan_finished",
@@ -97,6 +123,9 @@ async def run_scan(
 
 async def run_maintenance() -> dict[str, int]:
     """Maintenance quotidienne : rétention corbeille (§5.6) et logs."""
+    # Bilan de validation, commande et diagnostic d'un encodage réussi suivent la
+    # rétention de ses logs ; gains, tailles et échecs restent pour les statistiques
+    details = (Job.ffmpeg_cmd, Job.validation_report, Job.diagnostics)
     async with session_scope() as session:
         config = await load_runtime_config(session)
     trashed = await asyncio.to_thread(
@@ -105,7 +134,22 @@ async def run_maintenance() -> dict[str, int]:
     logs = await asyncio.to_thread(
         purge_old_logs, config.log_dir, config.log_retention_days
     )
-    return {"trash_purged": trashed, "logs_purged": logs}
+    async with session_scope() as session:
+        slimmed = (
+            await session.execute(
+                update(Job)
+                .where(
+                    Job.state == JobState.SUCCESS,
+                    Job.finished_at < _now() - datetime.timedelta(days=config.log_retention_days),
+                    or_(*(c.is_not(None) for c in details)),
+                )
+                .values({c: null() for c in details})
+                .execution_options(synchronize_session=False)
+            )
+        ).rowcount
+    if slimmed:
+        logger.info("Historique : détails de %d encodage(s) expirés", slimmed)
+    return {"trash_purged": trashed, "logs_purged": logs, "jobs_slimmed": slimmed}
 
 
 class ScanScheduler:
@@ -121,6 +165,15 @@ class ScanScheduler:
     def shutdown(self) -> None:
         if self._scheduler.running:
             self._scheduler.shutdown(wait=False)
+
+    def next_runs(self) -> dict[int, datetime.datetime]:
+        """Prochain scan planifié par bibliothèque."""
+        prefix = "scan-lib-"
+        return {
+            int(job.id.removeprefix(prefix)): job.next_run_time
+            for job in self._scheduler.get_jobs()
+            if job.id.startswith(prefix)
+        }
 
     async def reload(self) -> None:
         """Reconstruit tous les jobs cron depuis la table libraries."""

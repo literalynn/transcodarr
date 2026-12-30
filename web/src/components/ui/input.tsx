@@ -15,15 +15,21 @@ export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputE
 );
 Input.displayName = "Input";
 
-export function Label({
+/** Libellé relié à son champ : cliquer dessus le sélectionne, les lecteurs d'écran l'annoncent. */
+export function Field({
+  label,
   className,
-  ...props
-}: React.LabelHTMLAttributes<HTMLLabelElement>) {
+  children,
+}: {
+  label: React.ReactNode;
+  className?: string;
+  children: React.ReactNode;
+}) {
   return (
-    <label
-      className={cn("text-xs font-medium text-muted-foreground", className)}
-      {...props}
-    />
+    <label className={cn("block", className)}>
+      <span className="text-xs font-medium text-muted-foreground">{label}</span>
+      {children}
+    </label>
   );
 }
 

@@ -3,7 +3,6 @@
  *  fichiers en échec (causes, méthodes essayées, relance ciblée).
  *  L'onglet actif et les filtres vivent dans l'URL (liens partageables). */
 
-import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ArrowUpToLine,
   Ban,
@@ -14,15 +13,14 @@ import {
   Search,
   TrendingDown,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import type { Job, MediaFile } from "@/api/client";
+import { errorDetail, type Job, type MediaFile } from "@/api/client";
 import {
   useFailures,
-  useFileAction,
   useFiles,
+  useIgnoreFiles,
   useInvalidate,
-  useJobAction,
   useJobs,
   useLibraries,
   useQueueState,
@@ -30,12 +28,18 @@ import {
   useRetryFailed,
   useReviewNoGain,
 } from "@/api/hooks";
+import { CancelJobButton } from "@/components/CancelJobButton";
 import { AttemptBadge, FailureBadge, StrategyBadge } from "@/components/diagnostics/badges";
 import { JobDetailDialog } from "@/components/diagnostics/JobDetailDialog";
-import { StatusBadge } from "@/components/ui/badge";
+import { CardList, ListCard, PAGE, Pager } from "@/components/lists";
+import { PauseNotice } from "@/components/PauseNotice";
+import { Badge, StatusBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ConfirmButton } from "@/components/ui/confirm";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Input, Select } from "@/components/ui/input";
+import { QueryBody } from "@/components/ui/query-state";
+import { Segmented } from "@/components/ui/segmented";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { FAILURE_CATEGORIES, failureMeta, STRATEGIES, strategyMeta } from "@/lib/failures";
 import {
@@ -47,22 +51,13 @@ import {
   formatPercent,
 } from "@/lib/format";
 import { useI18n, useT } from "@/lib/i18n";
-import { cn } from "@/lib/utils";
+import { cn, useDebounced } from "@/lib/utils";
 import { useQueueSocket } from "@/ws/useQueueSocket";
 
-const ROW_H = 40;
-const PAGE = 50;
+// Maximum accepté par l'API en une page
+const MAX_WAITING = 1000;
 
 type TabId = "waiting" | "active" | "history" | "failures";
-
-function useDebounced<T>(value: T, delay = 300): T {
-  const [debounced, setDebounced] = useState(value);
-  useEffect(() => {
-    const id = window.setTimeout(() => setDebounced(value), delay);
-    return () => window.clearTimeout(id);
-  }, [value, delay]);
-  return debounced;
-}
 
 function relativeFuture(iso: string | null | undefined, t: (s: string) => string): string | null {
   if (!iso) return null;
@@ -76,134 +71,167 @@ function relativeFuture(iso: string | null | undefined, t: (s: string) => string
 // ---------------------------------------------------------------------------
 function WaitingTab({ search }: { search: string }) {
   const t = useT();
-  const { data, isFetching } = useFiles(
-    { status: "queued", search, order: "queue", limit: 1000 },
-    { refetchInterval: 15000 },
-  );
+  const [limit, setLimit] = useState(PAGE);
+  const query = useFiles({ status: "queued", search, order: "queue", limit });
+  const { data } = query;
   const reorder = useReorderQueue();
-  const parentRef = useRef<HTMLDivElement>(null);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [localOrder, setLocalOrder] = useState<MediaFile[] | null>(null);
 
   const items = localOrder ?? data?.items ?? [];
-  const virtualizer = useVirtualizer({
-    count: items.length,
-    getScrollElement: () => parentRef.current,
-    estimateSize: () => ROW_H,
-    overscan: 20,
-  });
+  const total = data?.meta.total ?? 0;
+  // Une recherche masque des lignes : l'ordre affiché ne serait pas celui de la file
+  const draggable = !search;
 
-  const onDrop = (targetIndex: number) => {
-    if (dragIndex === null || dragIndex === targetIndex) {
-      setDragIndex(null);
-      return;
-    }
-    const next = [...items];
-    const moved = next.splice(dragIndex, 1)[0];
-    if (moved) {
-      next.splice(targetIndex, 0, moved);
-      setLocalOrder(next);
-      reorder.mutate(
-        next.map((f) => f.id),
-        { onSettled: () => setLocalOrder(null) },
-      );
-    }
+  // Rang 0 = « réencodage forcé » : un autre rang lui ferait perdre ce statut
+  const rank = (files: MediaFile[], movedId: number) =>
+    files.filter((f) => f.id === movedId || f.manual_rank !== 0).map((f) => f.id);
+
+  const onDrop = (target: number) => {
     setDragIndex(null);
+    const moved = dragIndex === null ? undefined : items[dragIndex];
+    if (dragIndex === null || !moved || dragIndex === target) return;
+    const next = items.filter((f) => f.id !== moved.id);
+    next.splice(target, 0, moved);
+    setLocalOrder(next);
+    // Seulement du haut jusqu'à la plus basse des deux positions : la suite
+    // garde son tri automatique
+    reorder.mutate(rank(next.slice(0, Math.max(dragIndex, target) + 1), moved.id), {
+      onSettled: () => setLocalOrder(null),
+    });
   };
 
-  const grid = "grid-cols-[24px_minmax(0,1fr)_80px_90px_90px_110px_160px_40px]";
+  // Le serveur décale les fichiers déjà classés à la main
+  const prioritize = (file: MediaFile) => reorder.mutate([file.id]);
+
+  const codec = (f: MediaFile) => f.video_codec ?? f.audio_codec ?? "—";
+  const attempt = (f: MediaFile) => {
+    if (!f.attempt_count) return <span className="text-muted-foreground">{t("1er essai")}</span>;
+    const delay = relativeFuture(f.next_attempt_at, t);
+    return (
+      <>
+        <AttemptBadge attempt={f.attempt_count + 1} />
+        <StrategyBadge strategy={f.next_strategy} />
+        {delay && <span className="text-muted-foreground">{delay}</span>}
+      </>
+    );
+  };
+  const rankBadge = (f: MediaFile) =>
+    f.manual_rank != null && (
+      <span className="mr-1 rounded bg-primary/15 px-1 text-primary">#{f.manual_rank}</span>
+    );
+  const priorityButton = (f: MediaFile) => (
+    <Button
+      size="sm"
+      variant="ghost"
+      title={t("Prioriser (tête de queue)")}
+      aria-label={t("Prioriser (tête de queue)")}
+      disabled={reorder.isPending || f.manual_rank === 0}
+      onClick={() => prioritize(f)}
+    >
+      <ArrowUpToLine className="h-3.5 w-3.5" />
+    </Button>
+  );
+
   return (
-    <div className={cn("overflow-x-auto rounded-md border", isFetching && "opacity-90")}>
-      <div className="min-w-[860px]">
-        <div
-          className={cn(
-            "grid gap-2 border-b bg-card px-2 py-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground",
-            grid,
+    <div className="space-y-3">
+      {reorder.error && (
+        <p role="alert" className="text-sm text-destructive">
+          {errorDetail(reorder.error) ?? t("Action impossible : le serveur n'a pas répondu.")}
+        </p>
+      )}
+      <QueryBody query={query} className="h-[62vh]">
+        <CardList empty={t("Aucun fichier en attente.")}>
+          {items.map((file) => (
+            <ListCard
+              key={file.id}
+              name={basename(file.path)}
+              info={`${codec(file)} · ${formatBytes(file.size_bytes)} · ${t("Gain estimé")} ${formatBytes(file.estimated_gain_bytes)}`}
+              badges={
+                <span className="flex flex-wrap items-center gap-1 text-xs">
+                  {rankBadge(file)}
+                  {attempt(file)}
+                </span>
+              }
+              action={priorityButton(file)}
+            />
+          ))}
+        </CardList>
+        <div className="hidden overflow-x-auto rounded-md border md:block">
+          <table className="w-full min-w-[860px] text-sm">
+            <thead>
+              <tr className="border-b bg-card text-left text-xs uppercase tracking-wide text-muted-foreground">
+                <th className="w-6 px-2 py-2" />
+                <th className="px-2 py-2">{t("Fichier")}</th>
+                <th className="px-2 py-2">{t("Codec")}</th>
+                <th className="px-2 py-2">{t("Résolution")}</th>
+                <th className="px-2 py-2">{t("Bitrate")}</th>
+                <th className="px-2 py-2">{t("Gain estimé")}</th>
+                <th className="px-2 py-2">{t("Tentative")}</th>
+                <th className="px-2 py-2" />
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((file, index) => (
+                <tr
+                  key={file.id}
+                  draggable={draggable}
+                  onDragStart={() => setDragIndex(index)}
+                  onDragEnd={() => setDragIndex(null)}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={() => onDrop(index)}
+                  className={cn(
+                    "border-b border-border/50 hover:bg-accent/40",
+                    draggable && "cursor-grab",
+                    dragIndex === index && "opacity-40",
+                  )}
+                >
+                  <td className="px-2 py-1.5">
+                    {draggable && <GripVertical className="h-3.5 w-3.5 text-muted-foreground" />}
+                  </td>
+                  <td className="max-w-[24rem] truncate px-2 py-1.5 font-mono text-xs" title={file.path}>
+                    {rankBadge(file)}
+                    {basename(file.path)}
+                  </td>
+                  <td className="px-2 py-1.5 font-mono text-xs">{codec(file)}</td>
+                  <td className="whitespace-nowrap px-2 py-1.5 font-mono text-xs">
+                    {file.resolution_bucket ?? "—"}
+                    {file.hdr_format && file.hdr_format !== "sdr" ? " HDR" : ""}
+                  </td>
+                  <td className="whitespace-nowrap px-2 py-1.5 font-mono text-xs">
+                    {formatBitrate(file.video_bitrate_kbps ?? file.audio_bitrate_kbps)}
+                  </td>
+                  <td className="whitespace-nowrap px-2 py-1.5 font-mono text-xs text-success">
+                    {formatBytes(file.estimated_gain_bytes)}
+                  </td>
+                  <td className="px-2 py-1.5">
+                    <span className="flex flex-wrap items-center gap-1 text-xs">{attempt(file)}</span>
+                  </td>
+                  <td className="px-2 py-1 text-right">{priorityButton(file)}</td>
+                </tr>
+              ))}
+              {items.length === 0 && (
+                <tr>
+                  <td colSpan={8} className="py-10 text-center text-sm text-muted-foreground">
+                    {t("Aucun fichier en attente.")}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
+          <span>
+            {items.length.toLocaleString()} / {total.toLocaleString()} {t("fichier(s) en attente")}
+            {draggable && <span className="hidden md:inline"> — {t("glisser pour réordonner")}</span>}
+          </span>
+          {items.length < Math.min(total, MAX_WAITING) && (
+            <Button variant="outline" size="sm" onClick={() => setLimit(Math.min(limit + PAGE, MAX_WAITING))}>
+              {t("Afficher la suite")}
+            </Button>
           )}
-        >
-          <span />
-          <span>{t("Fichier")}</span>
-          <span>{t("Codec")}</span>
-          <span>{t("Résolution")}</span>
-          <span>{t("Bitrate")}</span>
-          <span>{t("Gain estimé")}</span>
-          <span>{t("Tentative")}</span>
-          <span />
         </div>
-        <div ref={parentRef} className="h-[62vh] overflow-auto">
-          {items.length === 0 ? (
-            <div className="py-10 text-center text-sm text-muted-foreground">
-              {t("Aucun fichier en attente.")}
-            </div>
-          ) : (
-            <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
-              {virtualizer.getVirtualItems().map((row) => {
-                const file = items[row.index];
-                if (!file) return null;
-                const delay = relativeFuture(file.next_attempt_at, t);
-                return (
-                  <div
-                    key={file.id}
-                    draggable
-                    onDragStart={() => setDragIndex(row.index)}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={() => onDrop(row.index)}
-                    className={cn(
-                      "absolute left-0 grid w-full cursor-grab items-center gap-2 border-b border-border/50 px-2 text-sm hover:bg-accent/40",
-                      grid,
-                    )}
-                    style={{ top: row.start, height: ROW_H }}
-                  >
-                    <GripVertical className="h-3.5 w-3.5 text-muted-foreground" />
-                    <span className="truncate font-mono text-xs" title={file.path}>
-                      {file.manual_rank !== null && file.manual_rank !== undefined && (
-                        <span className="mr-1 rounded bg-primary/15 px-1 text-primary">
-                          #{file.manual_rank}
-                        </span>
-                      )}
-                      {basename(file.path)}
-                    </span>
-                    <span className="font-mono text-xs">{file.video_codec ?? file.audio_codec ?? "—"}</span>
-                    <span className="font-mono text-xs">
-                      {file.resolution_bucket ?? "—"}
-                      {file.hdr_format && file.hdr_format !== "sdr" ? " HDR" : ""}
-                    </span>
-                    <span className="font-mono text-xs">
-                      {formatBitrate(file.video_bitrate_kbps ?? file.audio_bitrate_kbps)}
-                    </span>
-                    <span className="font-mono text-xs text-success">
-                      {formatBytes(file.estimated_gain_bytes)}
-                    </span>
-                    <span className="flex min-w-0 items-center gap-1 text-xs">
-                      {(file.attempt_count ?? 0) > 0 ? (
-                        <>
-                          <AttemptBadge attempt={(file.attempt_count ?? 0) + 1} />
-                          <StrategyBadge strategy={file.next_strategy} />
-                          {delay && <span className="truncate text-muted-foreground">{delay}</span>}
-                        </>
-                      ) : (
-                        <span className="text-muted-foreground">{t("1er essai")}</span>
-                      )}
-                    </span>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      title={t("Prioriser (tête de queue)")}
-                      onClick={() => reorder.mutate([file.id])}
-                    >
-                      <ArrowUpToLine className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-        <div className="border-t px-2 py-1.5 text-xs text-muted-foreground">
-          {(data?.meta.total ?? 0).toLocaleString()} {t("fichier(s) en attente — glisser pour réordonner")}
-          {(data?.meta.total ?? 0) > 1000 && ` · ${t("1 000 premiers affichés")}`}
-        </div>
-      </div>
+      </QueryBody>
     </div>
   );
 }
@@ -213,13 +241,12 @@ function WaitingTab({ search }: { search: string }) {
 // ---------------------------------------------------------------------------
 function ActiveTab({ onDetails }: { onDetails: (jobId: number) => void }) {
   const { t, tPhase } = useI18n();
-  const { active } = useQueueSocket();
-  const jobAction = useJobAction();
+  const { active, connected } = useQueueSocket();
   return (
     <div className="space-y-2">
       {active.length === 0 && (
         <div className="rounded-md border py-10 text-center text-sm text-muted-foreground">
-          {t("Aucun encodage en cours.")}
+          {connected ? t("Aucun encodage en cours.") : t("Connexion au serveur…")}
         </div>
       )}
       {active.map((job) => (
@@ -245,14 +272,7 @@ function ActiveTab({ onDetails }: { onDetails: (jobId: number) => void }) {
           <span className="w-16 text-right font-mono text-xs">{job.fps ? `${job.fps.toFixed(0)} fps` : "—"}</span>
           <span className="w-14 text-right font-mono text-xs">{job.speed ? `${job.speed.toFixed(2)}x` : "—"}</span>
           <span className="w-16 text-right font-mono text-xs">{formatDuration(job.eta_s)}</span>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="text-destructive"
-            onClick={() => jobAction.mutate({ id: job.job_id, action: "cancel" })}
-          >
-            {t("Annuler")}
-          </Button>
+          <CancelJobButton jobId={job.job_id} path={job.path} variant="ghost" className="text-destructive" />
         </div>
       ))}
     </div>
@@ -310,7 +330,7 @@ function HistoryTab({
   const [offset, setOffset] = useState(0);
   useEffect(() => setOffset(0), [outcome, category, strategy, libraryId, sort, search]);
 
-  const { data, isFetching } = useJobs({
+  const query = useJobs({
     outcome: category ? "failed" : outcome,
     failure_category: category || undefined,
     strategy: strategy || undefined,
@@ -320,6 +340,8 @@ function HistoryTab({
     limit: PAGE,
     offset,
   });
+  const { data } = query;
+  const items = data?.items ?? [];
   const libraryName = (id: number) => libraries?.find((l) => l.id === id)?.name ?? `#${id}`;
 
   const exportCsv = () => {
@@ -335,26 +357,16 @@ function HistoryTab({
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
-        <div className="inline-flex h-8 flex-wrap items-center rounded-md bg-muted p-0.5" role="radiogroup">
-          {OUTCOMES.map((o) => (
-            <button
-              key={o.value}
-              role="radio"
-              aria-checked={!category && outcome === o.value}
-              onClick={() => {
-                setParam("category", null);
-                setParam("outcome", o.value === "finished" ? null : o.value);
-              }}
-              className={cn(
-                "rounded px-2.5 py-1 text-xs font-medium text-muted-foreground",
-                !category && outcome === o.value && "bg-background text-foreground shadow-sm",
-              )}
-            >
-              {t(o.label)}
-            </button>
-          ))}
-        </div>
-        <Select className="w-40" value={libraryId} onChange={(e) => setParam("library", e.target.value || null)}>
+        <Segmented
+          options={OUTCOMES}
+          value={category ? "" : outcome}
+          label={t("Issue")}
+          onChange={(value) => {
+            setParam("category", null);
+            setParam("outcome", value === "finished" ? null : value);
+          }}
+        />
+        <Select className="w-52" aria-label={t("Bibliothèque")} value={libraryId} onChange={(e) => setParam("library", e.target.value || null)}>
           <option value="">{t("Toutes les bibliothèques")}</option>
           {(libraries ?? []).map((lib) => (
             <option key={lib.id} value={lib.id}>
@@ -362,7 +374,7 @@ function HistoryTab({
             </option>
           ))}
         </Select>
-        <Select className="w-52" value={category} onChange={(e) => setParam("category", e.target.value || null)}>
+        <Select className="w-52" aria-label={t("Cause")} value={category} onChange={(e) => setParam("category", e.target.value || null)}>
           <option value="">{t("Toutes les causes")}</option>
           {Object.entries(FAILURE_CATEGORIES).map(([key, meta]) => (
             <option key={key} value={key}>
@@ -370,7 +382,7 @@ function HistoryTab({
             </option>
           ))}
         </Select>
-        <Select className="w-40" value={strategy} onChange={(e) => setParam("strategy", e.target.value || null)}>
+        <Select className="w-48" aria-label={t("Méthode")} value={strategy} onChange={(e) => setParam("strategy", e.target.value || null)}>
           <option value="">{t("Toutes les méthodes")}</option>
           {Object.entries(STRATEGIES).map(([key, meta]) => (
             <option key={key} value={key}>
@@ -378,7 +390,7 @@ function HistoryTab({
             </option>
           ))}
         </Select>
-        <Select className="w-44" value={sort} onChange={(e) => setParam("sort", e.target.value === "recent" ? null : e.target.value)}>
+        <Select className="w-44" aria-label={t("Tri")} value={sort} onChange={(e) => setParam("sort", e.target.value === "recent" ? null : e.target.value)}>
           <option value="recent">{t("Plus récents")}</option>
           <option value="gain">{t("Plus gros gain")}</option>
           <option value="size">{t("Plus gros fichiers")}</option>
@@ -390,105 +402,111 @@ function HistoryTab({
         </Button>
       </div>
 
-      <div className={cn("overflow-x-auto rounded-md border transition-opacity", isFetching && "opacity-70")}>
-        <table className="w-full min-w-[860px] text-sm">
-          <thead>
-            <tr className="border-b bg-card text-left text-xs uppercase tracking-wide text-muted-foreground">
-              <th className="px-2 py-2">{t("Date")}</th>
-              <th className="px-2 py-2">{t("Fichier")}</th>
-              <th className="px-2 py-2">{t("Issue")}</th>
-              <th className="px-2 py-2">{t("Méthode")}</th>
-              <th className="px-2 py-2">{t("Taille")}</th>
-              <th className="px-2 py-2 text-right">{t("Gain")}</th>
-              <th className="px-2 py-2 text-right">{t("Durée")}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {(data?.items ?? []).map((job) => (
-              <tr
-                key={job.id}
-                className="cursor-pointer border-b border-border/50 hover:bg-accent/40"
-                onClick={() => onDetails(job.id)}
-              >
-                <td className="whitespace-nowrap px-2 py-1.5 font-mono text-xs">
-                  {formatDate(job.finished_at ?? job.started_at)}
-                </td>
-                <td className="max-w-[18rem] px-2 py-1.5">
-                  <div className="truncate font-mono text-xs" title={job.src_path ?? ""}>
-                    {basename(job.src_path ?? "")}
-                  </div>
-                  <div className="text-[11px] text-muted-foreground">{libraryName(job.library_id)}</div>
-                </td>
-                <td className="px-2 py-1.5">
-                  <div className="flex flex-wrap items-center gap-1">
-                    <StatusBadge status={job.state} />
-                    {job.failure_category && <FailureBadge category={job.failure_category} />}
-                    {job.dry_run && <span className="text-[10px] font-bold text-warning">DRY</span>}
-                  </div>
-                  {job.state === "skipped_no_gain" && job.strategy === "preflight" && (
-                    <div className="text-[11px] text-muted-foreground">{t("écarté avant encodage")}</div>
+      <QueryBody query={query} className="h-[62vh]">
+        <CardList empty={t("Aucun job ne correspond à ces filtres.")}>
+          {items.map((job) => (
+            <ListCard
+              key={job.id}
+              name={basename(job.src_path ?? "")}
+              info={`${libraryName(job.library_id)} · ${formatDate(job.finished_at ?? job.started_at)} · ${formatDuration(job.duration_s)}`}
+              onOpen={() => onDetails(job.id)}
+              badges={
+                <>
+                  <StatusBadge status={job.state} />
+                  {job.failure_category && <FailureBadge category={job.failure_category} />}
+                  {job.dry_run && <Badge variant="warning">DRY RUN</Badge>}
+                  {job.bytes_saved != null && job.state === "success" && (
+                    <span className="font-mono text-xs text-success">
+                      {formatBytes(job.bytes_saved)} · {formatPercent(job.gain_percent)}
+                    </span>
                   )}
-                </td>
-                <td className="px-2 py-1.5">
-                  <div className="flex flex-wrap items-center gap-1">
-                    <StrategyBadge strategy={job.strategy} hideStandard={false} />
-                    <AttemptBadge attempt={job.attempt} />
-                  </div>
-                </td>
-                <td className="whitespace-nowrap px-2 py-1.5 font-mono text-xs">
-                  <div>
-                    {formatBytes(job.src_size_bytes)} → {formatBytes(job.dst_size_bytes)}
-                  </div>
-                  <div className="text-[11px] text-muted-foreground">
-                    {job.src_codec ?? "—"} → {job.dst_codec ?? "—"}
-                  </div>
-                </td>
-                <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs text-success">
-                  {job.bytes_saved != null && job.state === "success" ? (
-                    <>
-                      <div>{formatBytes(job.bytes_saved)}</div>
-                      <div className="text-[11px]">{formatPercent(job.gain_percent)}</div>
-                    </>
-                  ) : (
-                    "—"
-                  )}
-                </td>
-                <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs">
-                  {formatDuration(job.duration_s)}
-                </td>
+                </>
+              }
+            />
+          ))}
+        </CardList>
+        <div className="hidden overflow-x-auto rounded-md border md:block">
+          <table className="w-full min-w-[860px] text-sm">
+            <thead>
+              <tr className="border-b bg-card text-left text-xs uppercase tracking-wide text-muted-foreground">
+                <th className="px-2 py-2">{t("Date")}</th>
+                <th className="px-2 py-2">{t("Fichier")}</th>
+                <th className="px-2 py-2">{t("Issue")}</th>
+                <th className="px-2 py-2">{t("Méthode")}</th>
+                <th className="px-2 py-2">{t("Taille")}</th>
+                <th className="px-2 py-2 text-right">{t("Gain")}</th>
+                <th className="px-2 py-2 text-right">{t("Durée")}</th>
               </tr>
-            ))}
-            {data && data.items.length === 0 && (
-              <tr>
-                <td colSpan={7} className="py-10 text-center text-sm text-muted-foreground">
-                  {t("Aucun job ne correspond à ces filtres.")}
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      <div className="flex items-center justify-between text-sm text-muted-foreground">
-        <span>
-          {(data?.meta.total ?? 0).toLocaleString()} {t("job(s) — page")} {Math.floor(offset / PAGE) + 1}
-          {" / "}
-          {Math.max(1, Math.ceil((data?.meta.total ?? 0) / PAGE))}
-        </span>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>
-            {t("Précédent")}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={offset + PAGE >= (data?.meta.total ?? 0)}
-            onClick={() => setOffset(offset + PAGE)}
-          >
-            {t("Suivant")}
-          </Button>
+            </thead>
+            <tbody>
+              {items.map((job) => (
+                <tr
+                  key={job.id}
+                  className="cursor-pointer border-b border-border/50 hover:bg-accent/40"
+                  onClick={() => onDetails(job.id)}
+                >
+                  <td className="whitespace-nowrap px-2 py-1.5 font-mono text-xs">
+                    {formatDate(job.finished_at ?? job.started_at)}
+                  </td>
+                  <td className="max-w-[18rem] px-2 py-1.5">
+                    {/* Bouton : ouvrir le détail au clavier (le clic remonte à la ligne) */}
+                    <button className="block w-full truncate text-left font-mono text-xs" title={job.src_path ?? ""}>
+                      {basename(job.src_path ?? "")}
+                    </button>
+                    <div className="text-[11px] text-muted-foreground">{libraryName(job.library_id)}</div>
+                  </td>
+                  <td className="px-2 py-1.5">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <StatusBadge status={job.state} />
+                      {job.failure_category && <FailureBadge category={job.failure_category} />}
+                      {job.dry_run && <span className="text-[10px] font-bold text-warning">DRY</span>}
+                    </div>
+                    {job.state === "skipped_no_gain" && job.strategy === "preflight" && (
+                      <div className="text-[11px] text-muted-foreground">{t("écarté avant encodage")}</div>
+                    )}
+                  </td>
+                  <td className="px-2 py-1.5">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <StrategyBadge strategy={job.strategy} hideStandard={false} />
+                      <AttemptBadge attempt={job.attempt} />
+                    </div>
+                  </td>
+                  <td className="whitespace-nowrap px-2 py-1.5 font-mono text-xs">
+                    <div>
+                      {formatBytes(job.src_size_bytes)} → {formatBytes(job.dst_size_bytes)}
+                    </div>
+                    <div className="text-[11px] text-muted-foreground">
+                      {job.src_codec ?? "—"} → {job.dst_codec ?? "—"}
+                    </div>
+                  </td>
+                  <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs text-success">
+                    {job.bytes_saved != null && job.state === "success" ? (
+                      <>
+                        <div>{formatBytes(job.bytes_saved)}</div>
+                        <div className="text-[11px]">{formatPercent(job.gain_percent)}</div>
+                      </>
+                    ) : (
+                      "—"
+                    )}
+                  </td>
+                  <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs">
+                    {formatDuration(job.duration_s)}
+                  </td>
+                </tr>
+              ))}
+              {items.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="py-10 text-center text-sm text-muted-foreground">
+                    {t("Aucun job ne correspond à ces filtres.")}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
         </div>
-      </div>
+      </QueryBody>
+
+      <Pager total={data?.meta.total ?? 0} offset={offset} unit={t("job(s)")} onChange={setOffset} />
     </div>
   );
 }
@@ -516,13 +534,13 @@ function FailuresTab({
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [message, setMessage] = useState<string | null>(null);
   const retry = useRetryFailed();
-  const fileAction = useFileAction();
+  const ignore = useIgnoreFiles();
   useEffect(() => {
     setOffset(0);
     setSelected(new Set());
   }, [category, libraryId, search]);
 
-  const { data, isFetching } = useFiles({
+  const query = useFiles({
     status: "failed",
     failure_category: category || undefined,
     library_id: libraryId ? Number(libraryId) : undefined,
@@ -532,6 +550,7 @@ function FailuresTab({
     limit: PAGE,
     offset,
   });
+  const { data } = query;
   const items = data?.items ?? [];
   const total = data?.meta.total ?? 0;
   const chips = (failureStats?.categories ?? []).filter((c) => c.failed_files > 0);
@@ -550,6 +569,10 @@ function FailuresTab({
     setMessage(detail ?? null);
     setSelected(new Set());
   };
+  const failed = (error: unknown) =>
+    setMessage(errorDetail(error) ?? t("Action impossible : le serveur n'a pas répondu."));
+  const retryOne = (id: number) =>
+    retry.mutate({ file_ids: [id] }, { onSuccess: (d) => done(d.detail), onError: failed });
 
   return (
     <div className="space-y-3">
@@ -591,7 +614,7 @@ function FailuresTab({
       )}
 
       <div className="flex flex-wrap items-center gap-2">
-        <Select className="w-40" value={libraryId} onChange={(e) => setParam("library", e.target.value || null)}>
+        <Select className="w-52" aria-label={t("Bibliothèque")} value={libraryId} onChange={(e) => setParam("library", e.target.value || null)}>
           <option value="">{t("Toutes les bibliothèques")}</option>
           {(libraries ?? []).map((lib) => (
             <option key={lib.id} value={lib.id}>
@@ -600,201 +623,189 @@ function FailuresTab({
           ))}
         </Select>
         <div className="ml-auto flex flex-wrap items-center gap-2">
-          {message && <span className="text-xs text-muted-foreground">{message}</span>}
+          {message && <span role="status" className="text-xs text-muted-foreground">{message}</span>}
           {selected.size > 0 && (
             <>
               <Button
                 size="sm"
                 disabled={retry.isPending}
-                onClick={() => retry.mutate({ file_ids: [...selected] }, { onSuccess: (d) => done(d.detail) })}
+                onClick={() =>
+                  retry.mutate({ file_ids: [...selected] }, { onSuccess: (d) => done(d.detail), onError: failed })
+                }
               >
                 <RotateCcw className="h-3.5 w-3.5" /> {t("Relancer la sélection")} ({selected.size})
               </Button>
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={async () => {
-                  for (const id of selected) await fileAction.mutateAsync({ id, action: "ignore" });
-                  done(`${selected.size} ${t("fichier(s) ignoré(s)")}`);
-                }}
+                disabled={ignore.isPending}
+                onClick={() =>
+                  ignore.mutate([...selected], {
+                    onSuccess: (n) => done(`${n} / ${selected.size} ${t("fichier(s) ignoré(s)")}`),
+                    onError: failed,
+                  })
+                }
               >
                 <Ban className="h-3.5 w-3.5" /> {t("Ignorer la sélection")}
               </Button>
             </>
           )}
-          <Button
+          <ConfirmButton
             size="sm"
             variant="secondary"
             disabled={retry.isPending || total === 0}
-            onClick={() =>
-              retry.mutate(
-                {
-                  failure_category: category || undefined,
-                  library_id: libraryId ? Number(libraryId) : undefined,
-                },
-                { onSuccess: (d) => done(d.detail) },
+            title={category || libraryId ? t("Relancer ces échecs ?") : t("Relancer tous les échecs ?")}
+            body={`${total.toLocaleString()} ${t("fichier(s) en échec repartent en file, avec toutes les méthodes.")}`}
+            confirmLabel={t("Relancer")}
+            confirmVariant="default"
+            onConfirm={async () =>
+              done(
+                (
+                  await retry.mutateAsync({
+                    failure_category: category || undefined,
+                    library_id: libraryId ? Number(libraryId) : undefined,
+                  })
+                ).detail,
               )
             }
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            {category || libraryId ? t("Relancer ce filtre") : t("Relancer tous les échecs")} ({total})
-          </Button>
+            {category || libraryId ? t("Relancer ce filtre") : t("Relancer tous les échecs")} ({total.toLocaleString()})
+          </ConfirmButton>
         </div>
       </div>
 
-      {/* Mobile : cartes */}
-      <ul className={cn("space-y-2 md:hidden", isFetching && "opacity-70")}>
-        {items.map((file) => (
-          <li key={file.id} className="rounded-md border bg-card p-3">
-            <div className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                className="mt-1"
-                aria-label={basename(file.path)}
-                checked={selected.has(file.id)}
-                onChange={() => toggle(file.id)}
-              />
-              <button className="min-w-0 flex-1 text-left" onClick={() => onFileDetails(file.id)}>
-                <div className="break-all font-mono text-xs">{basename(file.path)}</div>
-                <div className="mt-0.5 text-[11px] text-muted-foreground">
-                  {libraryName(file.library_id)} · {formatBytes(file.size_bytes)} ·{" "}
-                  {(file.job_count ?? 0).toLocaleString()} {t("tent.")}
-                </div>
-                <div className="mt-1.5">
-                  <FailureBadge category={file.failure_category ?? "unknown"} />
-                </div>
-              </button>
-              <Button
-                size="icon"
-                variant="ghost"
-                aria-label={t("Relancer avec toutes les méthodes")}
-                onClick={() => retry.mutate({ file_ids: [file.id] }, { onSuccess: (d) => done(d.detail) })}
-              >
-                <RotateCcw className="h-4 w-4" />
-              </Button>
-            </div>
-          </li>
-        ))}
-        {data && items.length === 0 && (
-          <li className="rounded-md border py-10 text-center text-sm text-muted-foreground">
-            {t("Aucun fichier en échec définitif.")}
-          </li>
-        )}
-      </ul>
-
-      {/* Bureau : tableau */}
-      <div className={cn("hidden overflow-x-auto rounded-md border transition-opacity md:block", isFetching && "opacity-70")}>
-        <table className="w-full min-w-[860px] text-sm">
-          <thead>
-            <tr className="border-b bg-card text-left text-xs uppercase tracking-wide text-muted-foreground">
-              <th className="w-8 px-2 py-2">
+      <QueryBody query={query} className="h-[50vh]">
+        <CardList empty={t("Aucun fichier en échec définitif.")}>
+          {items.map((file) => (
+            <ListCard
+              key={file.id}
+              name={basename(file.path)}
+              info={`${libraryName(file.library_id)} · ${formatBytes(file.size_bytes)} · ${(file.job_count ?? 0).toLocaleString()} ${t("tent.")}`}
+              badges={<FailureBadge category={file.failure_category ?? "unknown"} />}
+              onOpen={() => onFileDetails(file.id)}
+              lead={
                 <input
                   type="checkbox"
-                  aria-label={t("Tout sélectionner")}
-                  checked={allOnPageSelected}
-                  onChange={() =>
-                    setSelected((prev) => {
-                      const next = new Set(prev);
-                      for (const f of items) {
-                        if (allOnPageSelected) next.delete(f.id);
-                        else next.add(f.id);
-                      }
-                      return next;
-                    })
-                  }
+                  className="mt-1"
+                  aria-label={basename(file.path)}
+                  checked={selected.has(file.id)}
+                  onChange={() => toggle(file.id)}
                 />
-              </th>
-              <th className="px-2 py-2">{t("Fichier")}</th>
-              <th className="px-2 py-2">{t("Cause")}</th>
-              <th className="px-2 py-2">{t("Méthodes essayées")}</th>
-              <th className="px-2 py-2 text-right">{t("Tentatives")}</th>
-              <th className="px-2 py-2" />
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((file) => (
-              <tr
-                key={file.id}
-                className="cursor-pointer border-b border-border/50 align-top hover:bg-accent/40"
-                onClick={() => onFileDetails(file.id)}
-              >
-                <td className="px-2 py-2" onClick={(e) => e.stopPropagation()}>
+              }
+              action={
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  aria-label={t("Relancer avec toutes les méthodes")}
+                  onClick={() => retryOne(file.id)}
+                >
+                  <RotateCcw className="h-4 w-4" />
+                </Button>
+              }
+            />
+          ))}
+        </CardList>
+        <div className="hidden overflow-x-auto rounded-md border md:block">
+          <table className="w-full min-w-[860px] text-sm">
+            <thead>
+              <tr className="border-b bg-card text-left text-xs uppercase tracking-wide text-muted-foreground">
+                <th className="w-8 px-2 py-2">
                   <input
                     type="checkbox"
-                    aria-label={basename(file.path)}
-                    checked={selected.has(file.id)}
-                    onChange={() => toggle(file.id)}
+                    aria-label={t("Tout sélectionner")}
+                    checked={allOnPageSelected}
+                    onChange={() =>
+                      setSelected((prev) => {
+                        const next = new Set(prev);
+                        for (const f of items) {
+                          if (allOnPageSelected) next.delete(f.id);
+                          else next.add(f.id);
+                        }
+                        return next;
+                      })
+                    }
                   />
-                </td>
-                <td className="max-w-sm px-2 py-2">
-                  <div className="truncate font-mono text-xs" title={file.path}>
-                    {basename(file.path)}
-                  </div>
-                  <div className="text-[11px] text-muted-foreground">
-                    {libraryName(file.library_id)} · {file.video_codec ?? file.audio_codec ?? "?"} ·{" "}
-                    {formatBytes(file.size_bytes)}
-                  </div>
-                </td>
-                <td className="max-w-md px-2 py-2">
-                  <FailureBadge category={file.failure_category ?? "unknown"} />
-                  {file.last_error && (
-                    <div className="mt-0.5 line-clamp-2 break-all font-mono text-[11px] text-muted-foreground" title={file.last_error}>
-                      {file.last_error}
+                </th>
+                <th className="px-2 py-2">{t("Fichier")}</th>
+                <th className="px-2 py-2">{t("Cause")}</th>
+                <th className="px-2 py-2">{t("Méthodes essayées")}</th>
+                <th className="px-2 py-2 text-right">{t("Tentatives")}</th>
+                <th className="px-2 py-2" />
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((file) => (
+                <tr
+                  key={file.id}
+                  className="cursor-pointer border-b border-border/50 align-top hover:bg-accent/40"
+                  onClick={() => onFileDetails(file.id)}
+                >
+                  <td className="px-2 py-2" onClick={(e) => e.stopPropagation()}>
+                    <input
+                      type="checkbox"
+                      aria-label={basename(file.path)}
+                      checked={selected.has(file.id)}
+                      onChange={() => toggle(file.id)}
+                    />
+                  </td>
+                  <td className="max-w-sm px-2 py-2">
+                    <button className="block w-full truncate text-left font-mono text-xs" title={file.path}>
+                      {basename(file.path)}
+                    </button>
+                    <div className="text-[11px] text-muted-foreground">
+                      {libraryName(file.library_id)} · {file.video_codec ?? file.audio_codec ?? "?"} ·{" "}
+                      {formatBytes(file.size_bytes)}
                     </div>
-                  )}
-                </td>
-                <td className="px-2 py-2">
-                  <div className="flex flex-wrap gap-1">
-                    {(file.strategies_tried ?? []).length > 0 ? (
-                      (file.strategies_tried ?? []).map((s) => (
-                        <span key={s} className="rounded bg-muted px-1.5 py-0.5 text-[11px]" title={t(strategyMeta(s).description)}>
-                          {t(strategyMeta(s).label)}
-                        </span>
-                      ))
-                    ) : (
-                      <span className="text-[11px] text-muted-foreground">{t("avant les replis")}</span>
+                  </td>
+                  <td className="max-w-md px-2 py-2">
+                    <FailureBadge category={file.failure_category ?? "unknown"} />
+                    {file.last_error && (
+                      <div className="mt-0.5 line-clamp-2 break-all font-mono text-[11px] text-muted-foreground" title={file.last_error}>
+                        {file.last_error}
+                      </div>
                     )}
-                  </div>
-                </td>
-                <td className="px-2 py-2 text-right font-mono text-xs">{(file.job_count ?? 0).toLocaleString()}</td>
-                <td className="px-2 py-2 text-right" onClick={(e) => e.stopPropagation()}>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    title={t("Relancer avec toutes les méthodes")}
-                    onClick={() => retry.mutate({ file_ids: [file.id] }, { onSuccess: (d) => done(d.detail) })}
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                  </Button>
-                </td>
-              </tr>
-            ))}
-            {data && items.length === 0 && (
-              <tr>
-                <td colSpan={6} className="py-10 text-center text-sm text-muted-foreground">
-                  {t("Aucun fichier en échec définitif.")}
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      {total > PAGE && (
-        <div className="flex items-center justify-between text-sm text-muted-foreground">
-          <span>
-            {total.toLocaleString()} {t("fichier(s)")} — {t("page")} {Math.floor(offset / PAGE) + 1}
-          </span>
-          <div className="flex gap-2">
-            <Button variant="outline" size="sm" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>
-              {t("Précédent")}
-            </Button>
-            <Button variant="outline" size="sm" disabled={offset + PAGE >= total} onClick={() => setOffset(offset + PAGE)}>
-              {t("Suivant")}
-            </Button>
-          </div>
+                  </td>
+                  <td className="px-2 py-2">
+                    <div className="flex flex-wrap gap-1">
+                      {(file.strategies_tried ?? []).length > 0 ? (
+                        (file.strategies_tried ?? []).map((s) => (
+                          <span key={s} className="rounded bg-muted px-1.5 py-0.5 text-[11px]" title={t(strategyMeta(s).description)}>
+                            {t(strategyMeta(s).label)}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-[11px] text-muted-foreground">{t("avant les replis")}</span>
+                      )}
+                    </div>
+                  </td>
+                  <td className="px-2 py-2 text-right font-mono text-xs">{(file.job_count ?? 0).toLocaleString()}</td>
+                  <td className="px-2 py-2 text-right" onClick={(e) => e.stopPropagation()}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      title={t("Relancer avec toutes les méthodes")}
+                      aria-label={t("Relancer avec toutes les méthodes")}
+                      onClick={() => retryOne(file.id)}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </Button>
+                  </td>
+                </tr>
+              ))}
+              {items.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="py-10 text-center text-sm text-muted-foreground">
+                    {t("Aucun fichier en échec définitif.")}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
         </div>
-      )}
+      </QueryBody>
+
+      {total > PAGE && <Pager total={total} offset={offset} unit={t("fichier(s)")} onChange={setOffset} />}
     </div>
   );
 }
@@ -919,8 +930,6 @@ export function QueuePage() {
   const [reviewOpen, setReviewOpen] = useState(false);
   const invalidate = useInvalidate();
   const { data: queue } = useQueueState();
-  const { active } = useQueueSocket();
-  const { data: failureStats } = useFailures(null);
 
   const setParam = useMemo(
     () => (key: string, value: string | null) =>
@@ -937,10 +946,15 @@ export function QueuePage() {
   );
 
   const runAction = async (path: string) => {
-    const resp = await fetch(path, { method: "POST" });
-    const data = (await resp.json()) as { detail?: string };
-    setActionResult(data.detail ?? t("fait"));
-    invalidate("files", "queue", "jobs", "stats");
+    try {
+      const resp = await fetch(path, { method: "POST" });
+      if (!resp.ok) throw await resp.json();
+      const data = (await resp.json()) as { detail?: string };
+      setActionResult(data.detail ?? t("fait"));
+      invalidate("files", "queue", "jobs", "stats");
+    } catch (error) {
+      setActionResult(errorDetail(error) ?? t("Action impossible : le serveur n'a pas répondu."));
+    }
   };
 
   return (
@@ -948,7 +962,7 @@ export function QueuePage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-lg font-bold">{t("Queue")}</h1>
         <div className="flex flex-wrap items-center gap-2">
-          {actionResult && <span className="text-xs text-muted-foreground">{actionResult}</span>}
+          {actionResult && <span role="status" className="text-xs text-muted-foreground">{actionResult}</span>}
           <Button
             variant="secondary"
             size="sm"
@@ -978,12 +992,15 @@ export function QueuePage() {
             <Input
               className="pl-7"
               placeholder={t("Rechercher par chemin…")}
+              aria-label={t("Rechercher par chemin…")}
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
             />
           </div>
         </div>
       </div>
+
+      <PauseNotice />
 
       <Tabs
         value={tab}
@@ -1005,11 +1022,11 @@ export function QueuePage() {
             {t("En attente")} <Count n={queue?.waiting_count} />
           </TabsTrigger>
           <TabsTrigger value="active">
-            {t("En cours")} <Count n={active.length} />
+            {t("En cours")} <ActiveCount />
           </TabsTrigger>
           <TabsTrigger value="history">{t("Historique")}</TabsTrigger>
           <TabsTrigger value="failures">
-            {t("Échecs")} <Count n={failureStats?.failed_files_total} tone="bad" />
+            {t("Échecs")} <Count n={queue?.failed_count} tone="bad" />
           </TabsTrigger>
         </TabsList>
         <div className="mt-3">
@@ -1043,6 +1060,11 @@ export function QueuePage() {
       />
     </div>
   );
+}
+
+function ActiveCount() {
+  const { active, connected } = useQueueSocket();
+  return <Count n={connected ? active.length : null} />;
 }
 
 function Count({ n, tone }: { n: number | null | undefined; tone?: "bad" }) {

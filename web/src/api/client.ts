@@ -31,6 +31,8 @@ export type MediaStatus = Schemas["MediaStatus"];
 export type JobState = Schemas["JobState"];
 export type ResolutionBucket = Schemas["ResolutionBucket"];
 export type HealthOut = Schemas["HealthOut"];
+export type RunningScan = Schemas["ScanRunning"];
+export type LibraryScan = Schemas["LibraryScan"];
 export type ConfigExport = Schemas["ConfigExport"];
 
 /** Réponses des endpoints stats (typées côté back en dict → précisées ici). */
@@ -39,11 +41,8 @@ export interface StatsSummary {
   processed: number;
   by_status: Record<string, number>;
   bytes_saved: number;
-  avg_gain_percent: number | null;
-  throughput_files_per_hour: number;
   eta_s: number | null;
   queued: number;
-  libraries_dry_run: { id: number; name: string; dry_run: boolean | null }[];
 }
 
 /** Granularité des courbes d'activité (créneaux UTC renvoyés par l'API). */
@@ -61,7 +60,6 @@ export interface SavingsStats {
 
 export interface CodecStats {
   current: Record<string, number>;
-  replaced_sources: Record<string, number>;
 }
 
 export interface GainByBucket {
@@ -79,12 +77,6 @@ export interface ThroughputStats {
   /** Fichiers réencodés par heure, en moyenne sur la période écoulée */
   files_per_hour: number | null;
   points: { t: string; files: number; gpu_hours: number }[];
-  by_gpu: {
-    gpu_id: number | null;
-    files: number;
-    avg_fps: number | null;
-    gpu_hours: number;
-  }[];
 }
 
 export interface TopRemainingItem {
@@ -111,12 +103,8 @@ export interface FailureCategoryStat {
 
 export interface FailureStats {
   period_days: number | null;
-  total_jobs: number;
-  failed_jobs: number;
-  failure_rate: number;
   failed_files_total: number;
   categories: FailureCategoryStat[];
-  top_errors: { error: string; category: string | null; count: number }[];
 }
 
 export interface ReliabilityStats {
@@ -136,9 +124,6 @@ export interface ReliabilityStats {
   first_try_rate: number | null;
   recovered_by_fallback: number;
   files: {
-    attempted: number;
-    succeeded: number;
-    no_gain: number;
     failed_now: number;
     retrying_now: number;
     predicted_no_gain: number;
@@ -226,7 +211,6 @@ export interface CapabilitiesInfo {
   ffprobe_ok: boolean;
   libplacebo: boolean;
   libplacebo_dv: boolean;
-  dovi_tool_ok: boolean;
   mkvpropedit_ok: boolean;
   gpus: {
     gpu_id: number;
@@ -240,6 +224,14 @@ export interface CapabilitiesInfo {
     alt_api: string | null;
     alt_encoders: Record<string, { ok: boolean; error: string | null }>;
   }[];
+}
+
+/** Message d'une erreur d'API : `detail` de FastAPI (texte, ou liste de champs refusés). */
+export function errorDetail(error: unknown): string | null {
+  const detail = (error as { detail?: unknown } | null)?.detail;
+  if (typeof detail === "string") return detail;
+  if (!Array.isArray(detail)) return null;
+  return detail.map((d: { msg?: string }) => d.msg).filter(Boolean).join(" ; ") || null;
 }
 
 export async function fetchJson<T>(url: string): Promise<T> {

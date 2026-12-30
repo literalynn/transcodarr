@@ -1,4 +1,4 @@
-"""Matrice de traitement Dolby Vision / HDR (§5.3.1) + extraction L6.
+"""Matrice de traitement Dolby Vision / HDR (§5.3.1).
 
 Le planificateur `plan_treatment()` est LA source de vérité : il décide,
 pour chaque fichier sondé, du traitement vidéo (passthrough SDR, HDR10,
@@ -10,12 +10,9 @@ la matrice est refusé, jamais deviné.
 
 from __future__ import annotations
 
-import asyncio
-import json
 import logging
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
 
 from transcoder.core.probe import (
     DEFAULT_CONTENT_LIGHT,
@@ -236,7 +233,7 @@ def plan_treatment(
 
 
 # ---------------------------------------------------------------------------
-# Métadonnées HDR10 de sortie (§5.3.1) — source > RPU L6 > défauts sûrs
+# Métadonnées HDR10 de sortie (§5.3.1) — source > défauts sûrs
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True, slots=True)
 class Hdr10Metadata:
@@ -244,172 +241,17 @@ class Hdr10Metadata:
 
     mastering: MasteringDisplay
     content_light: ContentLightLevel
-    source: str  # "source" | "rpu_l6" | "default"
+    source: str  # "source" | "default"
 
 
-def l6_to_hdr10(l6: dict[str, Any]) -> Hdr10Metadata | None:
-    """Convertit un bloc L6 exporté par dovi_tool en MDCV/CLL (fonction pure).
-
-    Le L6 ne porte que les luminances : les primaires sont fixées au
-    mastering P3-D65 (défaut sûr §5.3.1). Les champs à 0 sont remplacés
-    par les défauts (0 = « non renseigné » dans le RPU).
-    """
-    max_lum = l6.get("max_display_mastering_luminance")
-    min_lum = l6.get("min_display_mastering_luminance")
-    max_cll = l6.get("max_content_light_level")
-    max_fall = l6.get("max_frame_average_light_level")
-    if not isinstance(max_lum, int) or max_lum <= 0:
-        return None
-    min_nits = (min_lum / 10000.0) if isinstance(min_lum, int) and min_lum > 0 else 0.0001
-    d = DEFAULT_MASTERING_DISPLAY
-    return Hdr10Metadata(
-        mastering=MasteringDisplay(
-            red_x=d.red_x,
-            red_y=d.red_y,
-            green_x=d.green_x,
-            green_y=d.green_y,
-            blue_x=d.blue_x,
-            blue_y=d.blue_y,
-            white_x=d.white_x,
-            white_y=d.white_y,
-            min_luminance=min_nits,
-            max_luminance=float(max_lum),
-        ),
-        content_light=ContentLightLevel(
-            max_cll=max_cll if isinstance(max_cll, int) and max_cll > 0 else 1000,
-            max_fall=max_fall if isinstance(max_fall, int) and max_fall > 0 else 400,
-        ),
-        source="rpu_l6",
-    )
-
-
-def default_hdr10_metadata() -> Hdr10Metadata:
-    return Hdr10Metadata(
-        mastering=DEFAULT_MASTERING_DISPLAY,
-        content_light=DEFAULT_CONTENT_LIGHT,
-        source="default",
-    )
-
-
-async def _extract_l6_via_dovi_tool(
-    src_path: str, *, ffmpeg_path: str, dovi_tool_path: str, tmp_dir: str
-) -> dict[str, Any] | None:
-    """Extrait le RPU (ffmpeg → dovi_tool) puis exporte le niveau 6.
-
-    Retourne le dict L6 ou None si un maillon échoue (binaire absent,
-    flux sans RPU exploitable…). Jamais d'exception : l'appelant retombe
-    sur les défauts sûrs.
-    """
-    import os
-    import uuid
-
-    rpu_path = os.path.join(tmp_dir, f"rpu-{uuid.uuid4().hex}.bin")
-    export_path = os.path.join(tmp_dir, f"l6-{uuid.uuid4().hex}.json")
-    try:
-        # ffmpeg demuxe le flux HEVC annex-B → dovi_tool extract-rpu, reliés
-        # par un pipe OS (pas de copie en mémoire Python)
-        read_fd, write_fd = os.pipe()
-        try:
-            ffmpeg = await asyncio.create_subprocess_exec(
-                ffmpeg_path,
-                "-hide_banner",
-                "-nostdin",
-                "-v",
-                "error",
-                "-i",
-                src_path,
-                "-map",
-                "0:v:0",
-                "-c:v",
-                "copy",
-                "-bsf:v",
-                "hevc_mp4toannexb",
-                "-f",
-                "hevc",
-                "-",
-                stdout=write_fd,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            dovi = await asyncio.create_subprocess_exec(
-                dovi_tool_path,
-                "extract-rpu",
-                "-",
-                "-o",
-                rpu_path,
-                stdin=read_fd,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-        finally:
-            os.close(write_fd)
-            os.close(read_fd)
-        await dovi.wait()
-        await ffmpeg.wait()
-        if dovi.returncode != 0 or not os.path.exists(rpu_path):
-            return None
-
-        export = await asyncio.create_subprocess_exec(
-            dovi_tool_path,
-            "export",
-            "-i",
-            rpu_path,
-            "--data",
-            f"level6={export_path}",
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        await export.wait()
-        if export.returncode != 0 or not os.path.exists(export_path):
-            return None
-        with open(export_path, encoding="utf-8") as fh:
-            data: Any = json.load(fh)
-        if isinstance(data, list):
-            data = next((d for d in data if isinstance(d, dict)), None)
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
-        return None
-    finally:
-        import contextlib
-        import os as _os
-
-        for p in (rpu_path, export_path):
-            with contextlib.suppress(OSError):
-                _os.unlink(p)
-
-
-async def resolve_output_hdr10_metadata(
-    probe: MediaProbe,
-    *,
-    ffmpeg_path: str,
-    dovi_tool_path: str,
-    tmp_dir: str,
-) -> Hdr10Metadata:
-    """MDCV/CLL de sortie : source → RPU L6 (dovi_tool) → défauts sûrs (§5.3.1)."""
+def resolve_output_hdr10_metadata(probe: MediaProbe) -> Hdr10Metadata:
+    """MDCV/CLL de sortie : source, sinon défauts sûrs (§5.3.1)."""
     if probe.mastering_display is not None and probe.content_light is not None:
         return Hdr10Metadata(
             mastering=probe.mastering_display,
             content_light=probe.content_light,
             source="source",
         )
-    if probe.hdr_format is HdrFormat.DOLBY_VISION and probe.video_codec == "hevc":
-        l6 = await _extract_l6_via_dovi_tool(
-            probe.path,
-            ffmpeg_path=ffmpeg_path,
-            dovi_tool_path=dovi_tool_path,
-            tmp_dir=tmp_dir,
-        )
-        if l6 is not None:
-            meta = l6_to_hdr10(l6)
-            if meta is not None:
-                logger.info(
-                    "MDCV/CLL reconstruits depuis le RPU L6 pour %s "
-                    "(max=%.0f nits, MaxCLL=%d, MaxFALL=%d)",
-                    probe.path,
-                    meta.mastering.max_luminance,
-                    meta.content_light.max_cll,
-                    meta.content_light.max_fall,
-                )
-                return meta
     # Compléter avec les morceaux disponibles, sinon défauts sûrs — loggé
     # explicitement comme l'exige le §5.3.1.
     mastering = probe.mastering_display or DEFAULT_MASTERING_DISPLAY

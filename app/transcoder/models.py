@@ -203,10 +203,14 @@ class Gpu(Base):
 class MediaFile(Base):
     __tablename__ = "media_files"
     __table_args__ = (
-        Index("ix_mf_lib_status", "library_id", "status"),
+        # INCLUDE : les compteurs du tableau de bord se lisent dans l'index seul
+        Index(
+            "ix_mf_lib_status",
+            "library_id",
+            "status",
+            postgresql_include=["video_codec", "audio_codec", "failure_category", "attempt_count"],
+        ),
         Index("ix_mf_queue", "status", text("manual_rank NULLS LAST")),
-        Index("ix_mf_mtime", "mtime"),
-        Index("ix_mf_gain", text("estimated_gain_bytes DESC NULLS LAST")),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
@@ -250,7 +254,6 @@ class MediaFile(Base):
     audio_bitrate_kbps: Mapped[int | None] = mapped_column(Integer)
     audio_streams: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB)
     subtitle_streams: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB)
-    probe: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
     # --- État --------------------------------------------------------------
     status: Mapped[MediaStatus] = mapped_column(
@@ -296,9 +299,17 @@ class Job(Base):
     __table_args__ = (
         Index("ix_jobs_mf", "media_file_id"),
         Index("ix_jobs_state", "state"),
-        Index("ix_jobs_finished", text("finished_at DESC")),
-        Index("ix_jobs_library", "library_id"),
-        Index("ix_jobs_failure_category", "failure_category"),
+        # Toutes les colonnes des statistiques : lues dans l'index (~60 Mo) et non
+        # dans la table (~800 Mo) à chaque rafraîchissement du tableau de bord
+        Index(
+            "ix_jobs_stats",
+            text("finished_at DESC"),
+            postgresql_include=[
+                "state", "library_id", "dry_run", "bytes_saved", "gain_percent", "duration_s",
+                "src_codec", "dst_codec", "src_resolution", "strategy", "attempt",
+                "failure_category",
+            ],
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
@@ -367,29 +378,6 @@ class Job(Base):
     diagnostics: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
     media_file: Mapped[MediaFile] = relationship(back_populates="jobs")
-    progress_snapshots: Mapped[list[JobProgressSnapshot]] = relationship(
-        back_populates="job", cascade="all, delete-orphan"
-    )
-
-
-# ---------------------------------------------------------------------------
-# job_progress_snapshots — échantillonnage pour les graphes de charge
-# ---------------------------------------------------------------------------
-class JobProgressSnapshot(Base):
-    __tablename__ = "job_progress_snapshots"
-
-    job_id: Mapped[int] = mapped_column(
-        ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True
-    )
-    ts: Mapped[datetime.datetime] = mapped_column(
-        DateTime(timezone=True), primary_key=True, server_default=text("now()")
-    )
-    percent: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
-    fps: Mapped[Decimal | None] = mapped_column(Numeric(8, 2))
-    speed: Mapped[Decimal | None] = mapped_column(Numeric(6, 2))
-    bitrate_kbps: Mapped[int | None] = mapped_column(Integer)
-
-    job: Mapped[Job] = relationship(back_populates="progress_snapshots")
 
 
 # ---------------------------------------------------------------------------

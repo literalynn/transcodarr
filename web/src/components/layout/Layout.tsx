@@ -1,6 +1,7 @@
 import {
   Activity,
   Cpu,
+  Files,
   FolderOpen,
   LayoutDashboard,
   ListOrdered,
@@ -9,18 +10,43 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
-import { NavLink, Outlet } from "react-router-dom";
+import { Suspense, useEffect, useState } from "react";
+import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { useHealth } from "@/api/hooks";
-import { useI18n } from "@/lib/i18n";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { Skeleton } from "@/components/ui/query-state";
+import { useI18n, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { useQueueSocket } from "@/ws/useQueueSocket";
 
 const NAV = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard },
   { to: "/queue", label: "Queue", icon: ListOrdered },
+  { to: "/files", label: "Fichiers", icon: Files },
   { to: "/libraries", label: "Bibliothèques", icon: FolderOpen },
   { to: "/settings", label: "GPU & Réglages", icon: Cpu },
 ];
+
+/** Liaison avec le serveur : le WebSocket dit s'il est en direct, /health s'il répond. */
+function ConnectionStatus() {
+  const t = useT();
+  const { data: health, isError } = useHealth();
+  const { connected } = useQueueSocket();
+  const [label, tone] =
+    isError || health?.database === false
+      ? [t("hors ligne"), "text-destructive"]
+      : !health
+        ? [t("connexion…"), "text-muted-foreground"]
+        : connected
+          ? [t("en direct"), "text-success"]
+          : [t("reconnexion…"), "text-warning"];
+  return (
+    <span role="status" className={cn("flex items-center gap-1.5 text-xs", tone)}>
+      <span className="inline-block h-1.5 w-1.5 rounded-full bg-current" />
+      {label}
+    </span>
+  );
+}
 
 function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   const { data: health } = useHealth();
@@ -64,27 +90,20 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
       </nav>
       <div className="border-t p-3 text-xs text-muted-foreground">
         <div className="flex items-center justify-between">
-          <span
-            className={cn(
-              "flex items-center gap-1.5",
-              health?.database ? "text-success" : "text-destructive",
-            )}
-          >
-            <span className="inline-block h-1.5 w-1.5 rounded-full bg-current" />
-            {health?.database ? t("en ligne") : t("hors ligne")}
-          </span>
+          <ConnectionStatus />
           <div className="flex items-center gap-1">
             <button
               onClick={() => setDark((d) => !d)}
               className="rounded p-1 hover:bg-accent"
               title={t("Basculer le thème")}
+              aria-label={t("Basculer le thème")}
             >
               {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
             </button>
           </div>
         </div>
         <div className="mt-1 font-mono">
-          {health?.workers ?? 0} {t("worker(s)")}
+          {health?.workers ?? "…"} {t("worker(s)")}
         </div>
       </div>
     </>
@@ -95,6 +114,7 @@ export function Layout() {
   const { data: health } = useHealth();
   const { t } = useI18n();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const { pathname } = useLocation();
 
   return (
     <div className="flex min-h-screen">
@@ -111,6 +131,7 @@ export function Layout() {
             <button
               className="absolute right-2 top-2 rounded p-1.5 text-muted-foreground hover:bg-accent"
               onClick={() => setMobileOpen(false)}
+              aria-label={t("Fermer le menu")}
             >
               <X className="h-4 w-4" />
             </button>
@@ -125,11 +146,15 @@ export function Layout() {
           <button
             className="rounded p-1.5 text-muted-foreground hover:bg-accent"
             onClick={() => setMobileOpen(true)}
+            aria-label={t("Ouvrir le menu")}
           >
             <Menu className="h-5 w-5" />
           </button>
           <Activity className="h-4 w-4 text-primary" />
           <span className="text-sm font-bold">Transcodarr</span>
+          <span className="ml-auto pr-1">
+            <ConnectionStatus />
+          </span>
         </div>
 
         {/* Badge DRY RUN impossible à rater (§9.4) */}
@@ -139,7 +164,11 @@ export function Layout() {
           </div>
         )}
         <main className="min-w-0 flex-1 p-3 sm:p-5">
-          <Outlet />
+          <ErrorBoundary key={pathname}>
+            <Suspense fallback={<Skeleton className="h-64" />}>
+              <Outlet />
+            </Suspense>
+          </ErrorBoundary>
         </main>
       </div>
     </div>

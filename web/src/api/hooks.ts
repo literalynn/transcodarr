@@ -68,9 +68,22 @@ export function useGpus() {
 export function useQueueState() {
   return useQuery({
     queryKey: ["queue"],
-    refetchInterval: 5000,
+    // Les jobs actifs arrivent par WebSocket : ici, seulement pause et compteurs
+    refetchInterval: 20000,
     queryFn: async () => {
       const { data, error } = await api.GET("/api/v1/queue");
+      if (error) throw error;
+      return data;
+    },
+  });
+}
+
+export function useScans() {
+  return useQuery({
+    queryKey: ["scans"],
+    refetchInterval: (query) => (query.state.data?.running ? 3000 : 60000),
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/v1/scans");
       if (error) throw error;
       return data;
     },
@@ -88,10 +101,9 @@ export interface FilesParams {
   offset?: number;
 }
 
-export function useFiles(params: FilesParams, options?: { refetchInterval?: number }) {
+export function useFiles(params: FilesParams) {
   return useQuery({
     queryKey: ["files", params],
-    refetchInterval: options?.refetchInterval,
     placeholderData: (previous) => previous,
     queryFn: async () => {
       const { data, error } = await api.GET("/api/v1/files", {
@@ -185,7 +197,7 @@ export function useJobDetail(jobId: number | null) {
 export function useHealth() {
   return useQuery({
     queryKey: ["health"],
-    refetchInterval: 15000,
+    refetchInterval: 30000,
     queryFn: async () => {
       const { data, error } = await api.GET("/api/v1/health");
       if (error) throw error;
@@ -213,10 +225,14 @@ export function useCapabilities(): UseQueryResult<CapabilitiesInfo> {
 }
 
 // --- Stats (§7.4) -----------------------------------------------------------
+// Le WebSocket les recharge à la fin des jobs : ce délai n'est qu'un filet
+const STATS_POLL_MS = 60000;
+
 export const useStatsSummary = (media: MediaFilter = null): UseQueryResult<StatsSummary> =>
   useQuery({
     queryKey: ["stats", "summary", media],
-    refetchInterval: 15000,
+    refetchInterval: STATS_POLL_MS,
+    placeholderData: (previous) => previous,
     queryFn: () => fetchJson<StatsSummary>(`/api/v1/stats/summary${statsQuery(null, media)}`),
   });
 
@@ -226,7 +242,7 @@ export const useSavingsOverTime = (
 ): UseQueryResult<SavingsStats> =>
   useQuery({
     queryKey: ["stats", "savings", days, media],
-    refetchInterval: 60000,
+    refetchInterval: STATS_POLL_MS,
     placeholderData: (previous) => previous,
     queryFn: () =>
       fetchJson<SavingsStats>(`/api/v1/stats/savings-over-time${statsQuery(days, media)}`),
@@ -235,6 +251,7 @@ export const useSavingsOverTime = (
 export const useCodecStats = (media: MediaFilter = null): UseQueryResult<CodecStats> =>
   useQuery({
     queryKey: ["stats", "codecs", media],
+    placeholderData: (previous) => previous,
     queryFn: () => fetchJson<CodecStats>(`/api/v1/stats/codecs${statsQuery(null, media)}`),
   });
 
@@ -244,7 +261,7 @@ export const useGainByBucket = (
 ): UseQueryResult<GainByBucket[]> =>
   useQuery({
     queryKey: ["stats", "gain-by-bucket", days, media],
-    refetchInterval: 60000,
+    refetchInterval: STATS_POLL_MS,
     placeholderData: (previous) => previous,
     queryFn: () =>
       fetchJson<GainByBucket[]>(`/api/v1/stats/gain-by-bucket${statsQuery(days, media)}`),
@@ -256,7 +273,7 @@ export const useThroughput = (
 ): UseQueryResult<ThroughputStats> =>
   useQuery({
     queryKey: ["stats", "throughput", days, media],
-    refetchInterval: 60000,
+    refetchInterval: STATS_POLL_MS,
     placeholderData: (previous) => previous,
     queryFn: () =>
       fetchJson<ThroughputStats>(`/api/v1/stats/throughput${statsQuery(days, media)}`),
@@ -265,6 +282,7 @@ export const useThroughput = (
 export const useTopRemaining = (media: MediaFilter = null): UseQueryResult<TopRemainingItem[]> =>
   useQuery({
     queryKey: ["stats", "top-remaining", media],
+    placeholderData: (previous) => previous,
     queryFn: () =>
       fetchJson<TopRemainingItem[]>(`/api/v1/stats/top-remaining${statsQuery(null, media)}`),
   });
@@ -275,7 +293,7 @@ export const useFailures = (
 ): UseQueryResult<FailureStats> =>
   useQuery({
     queryKey: ["stats", "failures", days, media],
-    refetchInterval: 30000,
+    refetchInterval: STATS_POLL_MS,
     placeholderData: (previous) => previous,
     queryFn: () => fetchJson<FailureStats>(`/api/v1/stats/failures${statsQuery(days, media)}`),
   });
@@ -286,7 +304,7 @@ export const useReliability = (
 ): UseQueryResult<ReliabilityStats> =>
   useQuery({
     queryKey: ["stats", "reliability", days, media],
-    refetchInterval: 30000,
+    refetchInterval: STATS_POLL_MS,
     placeholderData: (previous) => previous,
     queryFn: () =>
       fetchJson<ReliabilityStats>(`/api/v1/stats/reliability${statsQuery(days, media)}`),
@@ -295,6 +313,7 @@ export const useReliability = (
 export const useLibraryProgress = (media: MediaFilter = null): UseQueryResult<LibraryProgress[]> =>
   useQuery({
     queryKey: ["stats", "progress-by-library", media],
+    placeholderData: (previous) => previous,
     queryFn: () =>
       fetchJson<LibraryProgress[]>(`/api/v1/stats/progress-by-library${statsQuery(null, media)}`),
   });
@@ -330,7 +349,7 @@ export function usePatchLibrary() {
       if (error) throw error;
       return data;
     },
-    onSuccess: () => invalidate("libraries", "files", "queue"),
+    onSuccess: () => invalidate("libraries", "files", "queue", "scans"),
   });
 }
 
@@ -343,7 +362,7 @@ export function useDeleteLibrary() {
       });
       if (error) throw error;
     },
-    onSuccess: () => invalidate("libraries", "files", "queue", "stats"),
+    onSuccess: () => invalidate("libraries", "files", "queue", "stats", "scans"),
   });
 }
 
@@ -422,10 +441,28 @@ export function useFileAction() {
   });
 }
 
+/** Ignore une sélection : un seul rechargement à la fin, pas un par fichier. */
+export function useIgnoreFiles() {
+  const invalidate = useInvalidate();
+  return useMutation({
+    mutationFn: async (ids: number[]) => {
+      let ignored = 0;
+      for (const id of ids) {
+        const { error } = await api.POST("/api/v1/files/{file_id}/ignore", {
+          params: { path: { file_id: id } },
+        });
+        if (!error) ignored += 1;
+      }
+      return ignored;
+    },
+    onSettled: () => invalidate("files", "queue", "stats", "file"),
+  });
+}
+
 export function useJobAction() {
   const invalidate = useInvalidate();
   return useMutation({
-    mutationFn: async (args: { id: number; action: "cancel" | "retry" }) => {
+    mutationFn: async (args: { id: number; action: "cancel" | "retry" | "restore" }) => {
       const path = `/api/v1/jobs/{job_id}/${args.action}` as const;
       const { data, error } = await api.POST(path as "/api/v1/jobs/{job_id}/cancel", {
         params: { path: { job_id: args.id } },
@@ -433,7 +470,7 @@ export function useJobAction() {
       if (error) throw error;
       return data;
     },
-    onSuccess: () => invalidate("jobs", "queue", "files", "file", "stats"),
+    onSuccess: () => invalidate("jobs", "job", "queue", "files", "file", "stats"),
   });
 }
 

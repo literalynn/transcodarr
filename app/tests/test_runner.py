@@ -130,6 +130,33 @@ sys.exit(187)
     assert "erreur fatale" in result.log_tail
 
 
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [("Input/output error", 1), ("Stale file handle", 1), ("Invalid data found", 0)],
+)
+async def test_run_ffmpeg_source_read_error_is_a_failure(
+    tmp_path: Path, message: str, expected: int
+) -> None:
+    """FFmpeg rend 0 quand la source devient illisible en cours de route."""
+    fake = _fake_ffmpeg(
+        tmp_path, f'print("[in#0] Error during demuxing: {message}", file=sys.stderr)'
+    )
+    result = await run_ffmpeg([fake], duration_s=None, log_path=str(tmp_path / "j.log"))
+    assert result.exit_code == expected
+
+
+async def test_run_ffmpeg_dies_with_its_task(tmp_path: Path) -> None:
+    """Arrêt de l'application : FFmpeg ne doit pas la retenir jusqu'à la fin de l'encodage."""
+    fake = _fake_ffmpeg(tmp_path, "print('x', file=sys.stderr, flush=True)\ntime.sleep(30)")
+    log_path = tmp_path / "j.log"
+    task = asyncio.create_task(run_ffmpeg([fake], duration_s=None, log_path=str(log_path)))
+    while not (log_path.exists() and log_path.read_text()):
+        await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(asyncio.shield(task), 5)
+
+
 async def test_run_ffmpeg_cancellation_sends_sigterm(tmp_path: Path) -> None:
     fake = _fake_ffmpeg(
         tmp_path,

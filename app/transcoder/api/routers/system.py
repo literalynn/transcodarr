@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import datetime
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from tzlocal import get_localzone
 
+from transcoder import scan_service
 from transcoder.api import schemas
 from transcoder.api.deps import get_capabilities, get_queue_manager, get_scan_scheduler
 from transcoder.core.capabilities import Capabilities
@@ -24,17 +27,47 @@ router = APIRouter(tags=["system"])
 # Clés autorisées dans app_settings : tout le reste est refusé (typos, injection)
 _ALLOWED_SETTINGS: frozenset[str] = frozenset(
     {
-        "ffmpeg_path", "ffprobe_path", "dovi_tool_path", "mkvpropedit_path",
+        "ffmpeg_path", "ffprobe_path", "mkvpropedit_path",
         "tmp_strategy", "tmp_dir", "trash_dir", "dry_run_out_dir", "log_dir",
         "trash_retention_days", "log_retention_days", "immediate_delete",
         "dry_run_global", "max_concurrent_jobs", "min_free_disk_gb",
         "queue_paused", "dv_ssim_threshold", "dv_chroma_delta_max",
-        "validation_decode", "max_retries", "progress_snapshot_interval_s",
+        "validation_decode", "max_retries", "quiet_start", "quiet_end",
         "early_abort_no_gain", "preflight_gain_check", "preflight_decode_check",
         "auto_fallback", "audio_workers",
         "jellyfin_url", "jellyfin_api_key",
     }
 )
+
+
+# Un champ vidé dans l'UI arrivait en 0 : corbeille purgée au prochain passage,
+# encodages vidéo arrêtés
+_NUMBER_BOUNDS: dict[str, tuple[int, int]] = {
+    "trash_retention_days": (1, 3650),
+    "log_retention_days": (1, 3650),
+    "max_concurrent_jobs": (1, 32),
+    "min_free_disk_gb": (0, 100_000),
+    "dv_ssim_threshold": (0, 1),
+    "dv_chroma_delta_max": (0, 255),
+    "max_retries": (0, 10),
+    "audio_workers": (0, 4),
+}
+
+
+def _check_settings(values: dict[str, Any]) -> None:
+    if "tmp_strategy" in values and values["tmp_strategy"] not in (
+        "sibling",
+        "data_tmp",
+    ):
+        raise HTTPException(422, "tmp_strategy doit être 'sibling' ou 'data_tmp'")
+    for key, (low, high) in _NUMBER_BOUNDS.items():
+        value = values.get(key, low)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+            raise HTTPException(422, f"{key} doit être un nombre de {low} à {high}")
+    for key in ("quiet_start", "quiet_end"):
+        value = values.get(key)
+        if value is not None and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(value)):
+            raise HTTPException(422, f"{key} doit être une heure HH:MM")
 
 
 @router.get("/settings", response_model=schemas.SettingsOut)
@@ -55,13 +88,7 @@ async def patch_settings(
         "sample",
     ):
         raise HTTPException(422, "validation_decode doit être 'full' ou 'sample'")
-    if "tmp_strategy" in payload.values and payload.values["tmp_strategy"] not in (
-        "sibling",
-        "data_tmp",
-    ):
-        raise HTTPException(422, "tmp_strategy doit être 'sibling' ou 'data_tmp'")
-    if "audio_workers" in payload.values and payload.values["audio_workers"] not in range(5):
-        raise HTTPException(422, "audio_workers doit être un entier de 0 à 4")
+    _check_settings(payload.values)
     for key, value in payload.values.items():
         stmt = (
             pg_insert(AppSetting)
@@ -151,6 +178,7 @@ async def import_config(
     payload: schemas.ConfigExport,
     session: AsyncSession = Depends(get_db),
     scheduler: ScanScheduler = Depends(get_scan_scheduler),
+    qm: QueueManager = Depends(get_queue_manager),
 ) -> schemas.ConfigImportResult:
     """Import transactionnel : upsert par nom/chemin, ne touche NI aux
     fichiers connus NI à l'historique des jobs."""
@@ -171,6 +199,7 @@ async def import_config(
     )
     import decimal
 
+    _check_settings(payload.settings)
     n_settings = 0
     for key, value in payload.settings.items():
         if key not in _ALLOWED_SETTINGS:
@@ -258,8 +287,9 @@ async def import_config(
                     )
                 )
         n_libs += 1
-    await session.flush()
+    await session.commit()  # relu par le planificateur et les workers dans leur session
     await scheduler.reload()
+    await qm.reload_workers()
     return schemas.ConfigImportResult(libraries=n_libs, gpus=n_gpus, settings=n_settings)
 
 
@@ -311,8 +341,28 @@ async def health(
         database=db_ok,
         workers=qm.worker_count(),
         dry_run_global=config.dry_run_global,
+        timezone=str(get_localzone()),
         version=_APP_VERSION,
         build_date=_BUILD_DATE,
+    )
+
+
+@router.get("/scans", response_model=schemas.ScansOut)
+async def scans(
+    session: AsyncSession = Depends(get_db),
+    scheduler: ScanScheduler = Depends(get_scan_scheduler),
+) -> schemas.ScansOut:
+    """Scan en cours, prochain scan et dernier bilan de chaque bibliothèque."""
+    next_runs = scheduler.next_runs()
+    ids = (await session.scalars(select(Library.id).order_by(Library.id))).all()
+    return schemas.ScansOut(
+        running=schemas.ScanRunning(**scan_service.running) if scan_service.running else None,
+        libraries=[
+            schemas.LibraryScan(
+                library_id=i, next_run_at=next_runs.get(i), last=scan_service.last_scans.get(i)
+            )
+            for i in ids
+        ],
     )
 
 

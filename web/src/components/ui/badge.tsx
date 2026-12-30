@@ -28,6 +28,34 @@ export function Badge({ className, variant, ...props }: BadgeProps) {
   return <span className={cn(badgeVariants({ variant }), className)} {...props} />;
 }
 
+/** États d'un fichier (MediaStatus), dans l'ordre du filtre. */
+export const FILE_STATUSES = [
+  "pending",
+  "queued",
+  "processing",
+  "done",
+  "failed",
+  "skipped_no_gain",
+  "skipped_policy",
+  "ignored",
+];
+
+export const STATUS_LABELS: Record<string, string> = {
+  pending: "en attente de scan",
+  queued: "en file",
+  processing: "en cours",
+  done: "traité",
+  failed: "échec",
+  skipped_no_gain: "gain insuffisant",
+  skipped_policy: "non traité (politique)",
+  ignored: "ignoré",
+  running: "encodage",
+  validating: "validation",
+  replacing: "remplacement",
+  success: "succès",
+  cancelled: "annulé",
+};
+
 /** Badge d'état sémantique pour fichiers et jobs (vert/rouge/ambre, §7). */
 export function StatusBadge({ status }: { status: string }) {
   const t = useT();
@@ -42,20 +70,5 @@ export function StatusBadge({ status }: { status: string }) {
               status === "replacing"
             ? "info"
             : "default";
-  const labels: Record<string, string> = {
-    pending: "en attente de scan",
-    queued: "en file",
-    processing: "en cours",
-    done: "traité",
-    failed: "échec",
-    skipped_no_gain: "gain insuffisant",
-    skipped_policy: "non traité (politique)",
-    ignored: "ignoré",
-    running: "encodage",
-    validating: "validation",
-    replacing: "remplacement",
-    success: "succès",
-    cancelled: "annulé",
-  };
-  return <Badge variant={variant}>{t(labels[status] ?? status)}</Badge>;
+  return <Badge variant={variant}>{t(STATUS_LABELS[status] ?? status)}</Badge>;
 }

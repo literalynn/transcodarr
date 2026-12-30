@@ -712,7 +712,7 @@
      "queue"
     ],
     "summary": "Reorder",
-    "description": "Priorité manuelle (drag §7.2) : l'ordre reçu devient manual_rank 1..N.",
+    "description": "Priorité manuelle (drag §7.2) : l'ordre reçu devient manual_rank 1..N, devant\nles fichiers déjà classés qu'il ne cite pas (l'UI n'en affiche qu'une partie).",
     "operationId": "reorder_api_v1_queue_reorder_post",
     "requestBody": {
      "content": {
@@ -1019,6 +1019,49 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/JobDetail"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/jobs/{job_id}/restore": {
+   "post": {
+    "tags": [
+     "jobs"
+    ],
+    "summary": "Restore Original",
+    "description": "Remet l'original depuis la corbeille à la place de la version transcodée.\nLe fichier passe en « ignoré » : sinon le prochain scan le réencoderait.",
+    "operationId": "restore_original_api_v1_jobs__job_id__restore_post",
+    "parameters": [
+     {
+      "name": "job_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "title": "Job Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ActionResult"
         }
        }
       }
@@ -1648,7 +1691,7 @@
      "stats"
     ],
     "summary": "Summary",
-    "description": "KPIs du dashboard : traités/total, Go récupérés, gain moyen, débit, ETA.",
+    "description": "KPIs du dashboard : traités/total, Go récupérés, ETA.",
     "operationId": "summary_api_v1_stats_summary_get",
     "parameters": [
      {
@@ -1770,7 +1813,7 @@
      "stats"
     ],
     "summary": "Codecs",
-    "description": "Répartition des codecs avant/après (donut §7.4) : codec vidéo, ou\ncodec audio pour les bibliothèques musique.",
+    "description": "Répartition des codecs actuels (donut §7.4) : codec vidéo, ou\ncodec audio pour les bibliothèques musique.",
     "operationId": "codecs_api_v1_stats_codecs_get",
     "parameters": [
      {
@@ -2358,6 +2401,28 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/HealthOut"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/scans": {
+   "get": {
+    "tags": [
+     "system"
+    ],
+    "summary": "Scans",
+    "description": "Scan en cours, prochain scan et dernier bilan de chaque bibliothèque.",
+    "operationId": "scans_api_v1_scans_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScansOut"
         }
        }
       }
@@ -2994,6 +3059,10 @@
       "type": "boolean",
       "title": "Dry Run Global"
      },
+     "timezone": {
+      "type": "string",
+      "title": "Timezone"
+     },
      "version": {
       "type": "string",
       "title": "Version",
@@ -3016,7 +3085,8 @@
      "status",
      "database",
      "workers",
-     "dry_run_global"
+     "dry_run_global",
+     "timezone"
     ],
     "title": "HealthOut"
    },
@@ -3391,6 +3461,11 @@
        }
       ],
       "title": "Diagnostics"
+     },
+     "restorable": {
+      "type": "boolean",
+      "title": "Restorable",
+      "default": false
      }
     },
     "type": "object",
@@ -4299,6 +4374,43 @@
     "type": "object",
     "title": "LibraryPatch"
    },
+   "LibraryScan": {
+    "properties": {
+     "library_id": {
+      "type": "integer",
+      "title": "Library Id"
+     },
+     "next_run_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Next Run At"
+     },
+     "last": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/ScanSummary"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "type": "object",
+    "required": [
+     "library_id",
+     "next_run_at",
+     "last"
+    ],
+    "title": "LibraryScan"
+   },
    "MediaFileDetail": {
     "properties": {
      "id": {
@@ -5120,6 +5232,22 @@
      "waiting_count": {
       "type": "integer",
       "title": "Waiting Count"
+     },
+     "failed_count": {
+      "type": "integer",
+      "title": "Failed Count"
+     },
+     "quiet_until": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Quiet Until"
      }
     },
     "type": "object",
@@ -5127,7 +5255,8 @@
      "paused",
      "workers",
      "active",
-     "waiting_count"
+     "waiting_count",
+     "failed_count"
     ],
     "title": "QueueState"
    },
@@ -5203,6 +5332,93 @@
     "title": "RetryFailedRequest",
     "description": "Relance des échecs définitifs : tous, par bibliothèque, par catégorie\nou une sélection explicite de fichiers."
    },
+   "ScanRunning": {
+    "properties": {
+     "library_id": {
+      "type": "integer",
+      "title": "Library Id"
+     },
+     "name": {
+      "type": "string",
+      "title": "Name"
+     },
+     "phase": {
+      "type": "string",
+      "enum": [
+       "listing",
+       "checking"
+      ],
+      "title": "Phase"
+     },
+     "done": {
+      "type": "integer",
+      "title": "Done"
+     },
+     "total": {
+      "type": "integer",
+      "title": "Total"
+     },
+     "started_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Started At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "library_id",
+     "name",
+     "phase",
+     "done",
+     "total",
+     "started_at"
+    ],
+    "title": "ScanRunning"
+   },
+   "ScanSummary": {
+    "properties": {
+     "finished_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Finished At"
+     },
+     "duration_s": {
+      "type": "number",
+      "title": "Duration S"
+     },
+     "scanned": {
+      "type": "integer",
+      "title": "Scanned"
+     },
+     "new": {
+      "type": "integer",
+      "title": "New"
+     },
+     "queued": {
+      "type": "integer",
+      "title": "Queued"
+     },
+     "removed": {
+      "type": "integer",
+      "title": "Removed"
+     },
+     "errors": {
+      "type": "integer",
+      "title": "Errors"
+     }
+    },
+    "type": "object",
+    "required": [
+     "finished_at",
+     "duration_s",
+     "scanned",
+     "new",
+     "queued",
+     "removed",
+     "errors"
+    ],
+    "title": "ScanSummary"
+   },
    "ScanTriggered": {
     "properties": {
      "started": {
@@ -5220,6 +5436,33 @@
      "library_id"
     ],
     "title": "ScanTriggered"
+   },
+   "ScansOut": {
+    "properties": {
+     "running": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/ScanRunning"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "libraries": {
+      "items": {
+       "$ref": "#/components/schemas/LibraryScan"
+      },
+      "type": "array",
+      "title": "Libraries"
+     }
+    },
+    "type": "object",
+    "required": [
+     "running",
+     "libraries"
+    ],
+    "title": "ScansOut"
    },
    "SettingsOut": {
     "properties": {

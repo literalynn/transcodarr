@@ -3,9 +3,10 @@
  *  créneaux de temps renvoyés par l'API. */
 
 import type { ReactNode } from "react";
-import type { TimeUnit } from "@/api/client";
+import type { MediaFilter, StatsPeriod, TimeUnit } from "@/api/client";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import type { Lang } from "@/lib/i18n";
+import { QueryBody } from "@/components/ui/query-state";
+import { useT, type Lang } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 export const CHART = {
@@ -39,6 +40,29 @@ export const gridProps = {
 } as const;
 
 export const barCursor = { fill: "hsl(var(--accent))", opacity: 0.4 } as const;
+
+// ---------------------------------------------------------------------------
+// Filtres des statistiques
+// ---------------------------------------------------------------------------
+/** Filtres communs des cartes de statistiques. */
+export type StatsFilter = { period: StatsPeriod; media: MediaFilter };
+
+export const PERIODS: { value: StatsPeriod; label: string; tag: string }[] = [
+  { value: 1, label: "24 h", tag: "24 dernières heures" },
+  { value: 7, label: "7 j", tag: "7 derniers jours" },
+  { value: 30, label: "30 j", tag: "30 derniers jours" },
+  { value: null, label: "Tout", tag: "depuis le début" },
+];
+
+/** Rappel discret de la période dans le titre d'une carte filtrée. */
+export function PeriodTag({ period }: { period: StatsPeriod }) {
+  const t = useT();
+  const entry = PERIODS.find((p) => p.value === period);
+  if (!entry) return null;
+  return (
+    <span className="ml-1.5 font-normal normal-case tracking-normal">· {t(entry.tag)}</span>
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Créneaux de temps (UTC côté API)
@@ -159,12 +183,14 @@ export function LegendDot({ color, label }: { color: string; label: string }) {
 export function ChartCard({
   title,
   action,
+  query,
   children,
   className,
   bodyClassName,
 }: {
   title: ReactNode;
   action?: ReactNode;
+  query: Parameters<typeof QueryBody>[0]["query"];
   children: ReactNode;
   className?: string;
   bodyClassName?: string;
@@ -175,7 +201,11 @@ export function ChartCard({
         <CardTitle>{title}</CardTitle>
         {action}
       </CardHeader>
-      <CardContent className={cn("h-64", bodyClassName)}>{children}</CardContent>
+      <CardContent className={cn("h-64", bodyClassName)}>
+        <QueryBody query={query} className={bodyClassName && "h-56"}>
+          {children}
+        </QueryBody>
+      </CardContent>
     </Card>
   );
 }

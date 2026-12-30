@@ -48,6 +48,8 @@ EXPECTED_ENDPOINTS: list[tuple[str, str]] = [
     ("get", "/api/v1/jobs/{job_id}/log"),
     ("post", "/api/v1/jobs/{job_id}/cancel"),
     ("post", "/api/v1/jobs/{job_id}/retry"),
+    ("post", "/api/v1/jobs/{job_id}/restore"),
+    ("get", "/api/v1/scans"),
     ("get", "/api/v1/files"),
     ("post", "/api/v1/files/{file_id}/force"),
     ("post", "/api/v1/files/{file_id}/ignore"),

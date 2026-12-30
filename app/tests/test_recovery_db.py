@@ -68,7 +68,6 @@ def _config(tmp_path: Path) -> object:
     return RuntimeConfig(
         ffmpeg_path=FFMPEG,
         ffprobe_path=FFPROBE,
-        dovi_tool_path="/nonexistent",
         mkvpropedit_path="/nonexistent",
         tmp_strategy="sibling",
         tmp_dir=str(tmp_path / "tmp"),
@@ -87,7 +86,6 @@ def _config(tmp_path: Path) -> object:
         validation_decode="full",
         max_retries=2,
         early_abort_no_gain=False,
-        progress_snapshot_interval_s=1,
         preflight_gain_check=True,
         preflight_decode_check=True,
         auto_fallback=True,
@@ -152,7 +150,7 @@ def _caps(gpu_id: int) -> tuple[object, object]:
     )
     caps = Capabilities(
         ffmpeg_ok=True, ffmpeg_version="test", ffprobe_ok=True, libplacebo=False,
-        libplacebo_dv=False, dovi_tool_ok=False, mkvpropedit_ok=False, gpus=[gpu_cap],
+        libplacebo_dv=False, mkvpropedit_ok=False, gpus=[gpu_cap],
     )
     return gpu_cap, caps
 
@@ -363,7 +361,7 @@ async def test_hopeless_gain_is_skipped_without_encoding(env: Env) -> None:
 
     from transcoder.db import session_scope
     from transcoder.enums import MediaStatus
-    from transcoder.models import BitrateRule
+    from transcoder.models import BitrateRule, MediaFile
 
     _make_mp4_with_mov_text_and_data(env.media_dir / "episode.mp4")
     async with session_scope() as session:
@@ -378,3 +376,14 @@ async def test_hopeless_gain_is_skipped_without_encoding(env: Env) -> None:
     assert jobs == []
     assert mf.status is MediaStatus.SKIPPED_NO_GAIN  # type: ignore[attr-defined]
     assert mf.last_error.startswith("gain prévu insuffisant")  # type: ignore[attr-defined]
+
+    # Même verdict au pré-vol : le job écarté ne passe pas pour un essai à blanc
+    async with session_scope() as session:
+        await session.execute(
+            update(MediaFile)
+            .where(MediaFile.library_id == env.lib_id)
+            .values(status=MediaStatus.QUEUED)
+        )
+    await _run_once(env, _software_builder(lambda _s: False))
+    jobs, _ = await _jobs_and_file(env)
+    assert [(j.strategy, j.dry_run) for j in jobs] == [("preflight", False)]  # type: ignore[attr-defined]

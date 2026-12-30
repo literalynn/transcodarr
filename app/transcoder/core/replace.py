@@ -130,26 +130,36 @@ class ReplaceResult:
     extension_changed: bool
 
 
-def _move_to_trash(src_path: str, trash_dir: str, job_id: int) -> str:
-    """Déplace l'original en corbeille. rename même FS, sinon copie+unlink
-    (la copie est vérifiée par taille avant suppression de l'original)."""
+def _keep_in_trash(src_path: str, trash_dir: str, job_id: int) -> str:
+    """Met l'original en corbeille SANS le retirer de sa place : lien dur sur le
+    même filesystem, copie vérifiée sinon. À aucun moment un arrêt brutal ne
+    laisse l'original absent de son dossier sans remplaçant."""
     stamp = time.strftime("%Y%m%d-%H%M%S")
     dest_dir = os.path.join(trash_dir, f"{stamp}-job{job_id}")
-    os.makedirs(dest_dir, exist_ok=True)
     dest = os.path.join(dest_dir, os.path.basename(src_path))
     try:
-        os.rename(src_path, dest)
-    except OSError:
-        # Corbeille sur un autre filesystem : copie contrôlée puis unlink
-        src_size = os.path.getsize(src_path)
-        shutil.copy2(src_path, dest)
-        if os.path.getsize(dest) != src_size:
-            os.unlink(dest)
-            raise ReplaceError(
-                f"copie vers la corbeille incomplète pour {src_path} — original conservé"
-            ) from None
-        os.unlink(src_path)
+        os.makedirs(dest_dir, exist_ok=True)
+        try:
+            os.link(src_path, dest)
+        except OSError:
+            # Corbeille sur un autre filesystem, ou liens durs refusés
+            shutil.copy2(src_path, dest)
+            _fsync_file(dest)
+            if os.path.getsize(dest) != os.path.getsize(src_path):
+                raise OSError("copie incomplète") from None
+    except OSError as exc:
+        _drop_from_trash(dest)
+        raise ReplaceError(
+            f"mise en corbeille impossible pour {src_path} ({exc}) — original conservé"
+        ) from exc
     return dest
+
+
+def _drop_from_trash(trashed_path: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(trashed_path)
+    with contextlib.suppress(OSError):
+        os.rmdir(os.path.dirname(trashed_path))
 
 
 def replace_original(
@@ -171,52 +181,37 @@ def replace_original(
         raise ReplaceError(f"fichier temporaire absent : {tmp_path}")
     src_stat = os.stat(src_path)
 
-    stem, src_ext = os.path.splitext(src_path)
-    final_path = f"{stem}.{container.value}"
-    extension_changed = src_ext.lstrip(".").lower() != container.value
+    final_path = f"{os.path.splitext(src_path)[0]}.{container.value}"
+    # Film.MKV → Film.mkv compris : c'est un autre fichier, à ne pas écraser
+    extension_changed = final_path != src_path
     if extension_changed and os.path.exists(final_path):
         # Ex. album.flac à côté d'un album.opus : jamais d'écrasement d'un autre fichier
         raise ReplaceError(f"{final_path} existe déjà : remplacement refusé, original intact")
 
-    # 1) fsync du nouveau fichier avant toute destruction
+    # 1) nouveau fichier complet sur le disque, avec les dates et droits de l'original
+    _copy_metadata(src_stat, tmp_path)
     _fsync_file(tmp_path)
 
-    # 2) l'original part en corbeille (jamais de rm direct, §5.6)
+    # 2) l'original est aussi en corbeille (jamais de rm direct, §5.6)
     trashed: str | None = None
     if immediate_delete:
         logger.warning("Suppression immédiate activée : %s ne passera pas par la corbeille", src_path)
     else:
-        trashed = _move_to_trash(src_path, trash_dir, job_id)
+        trashed = _keep_in_trash(src_path, trash_dir, job_id)
 
-    # 3) rename atomique du temporaire vers le chemin final. En mode
-    # immediate_delete sans changement d'extension, ce rename écrase
-    # atomiquement l'original (le chemin final EST src_path).
+    # 3) même nom : le rename écrase atomiquement l'original. Autre extension : le
+    # nouveau fichier apparaît d'abord, puis l'original est retiré
     try:
-        os.rename(tmp_path, final_path)
+        if extension_changed:
+            _rename_without_overwrite(tmp_path, final_path)
+        else:
+            os.rename(tmp_path, final_path)
     except OSError as exc:
-        # Échec du rename : on remet l'original en place si possible
-        if trashed is not None and not os.path.exists(src_path):
-            os.rename(trashed, src_path)
-        raise ReplaceError(f"rename atomique impossible : {exc}") from exc
-
-    # 4) suppression immédiate demandée explicitement (désactivée par défaut) :
-    # si l'extension a changé, l'original occupe encore src_path
-    if immediate_delete and extension_changed and os.path.exists(src_path):
+        if trashed is not None:
+            _drop_from_trash(trashed)
+        raise ReplaceError(f"rename atomique impossible : {exc} — original intact") from exc
+    if extension_changed:
         os.unlink(src_path)
-
-    # 5) restauration métadonnées de l'original (§5.6)
-    try:
-        os.utime(final_path, (src_stat.st_atime, src_stat.st_mtime))
-    except OSError as exc:
-        logger.warning("Restauration mtime impossible sur %s : %s", final_path, exc)
-    try:
-        os.chown(final_path, src_stat.st_uid, src_stat.st_gid)
-    except (OSError, PermissionError) as exc:
-        logger.warning("Restauration uid/gid impossible sur %s : %s", final_path, exc)
-    try:
-        os.chmod(final_path, src_stat.st_mode & 0o7777)
-    except OSError as exc:
-        logger.warning("Restauration permissions impossible sur %s : %s", final_path, exc)
 
     _fsync_dir(os.path.dirname(final_path))
     if trashed is not None:
@@ -226,24 +221,56 @@ def replace_original(
     )
 
 
-def restore_from_trash(trashed_path: str, original_path: str) -> None:
-    """Rollback : remet un original depuis la corbeille (§9.5.8).
+def _rename_without_overwrite(src: str, dst: str) -> None:
+    """rename, mais FileExistsError si `dst` est apparu entre-temps (x.flac et
+    x.mp3 convertis en même temps visent le même x.opus)."""
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        raise
+    except OSError:
+        os.rename(src, dst)  # liens durs refusés : l'existence a été vérifiée plus haut
+    else:
+        os.unlink(src)
 
-    Refuse d'écraser un fichier existant : la version transcodée doit être
-    déplacée/supprimée explicitement d'abord.
-    """
+
+def _copy_metadata(src_stat: os.stat_result, path: str) -> None:
+    """Dates, propriétaire et permissions de l'original (§5.6), au mieux."""
+    try:
+        os.chown(path, src_stat.st_uid, src_stat.st_gid)
+    except OSError as exc:
+        logger.warning("Restauration uid/gid impossible sur %s : %s", path, exc)
+    try:
+        os.chmod(path, src_stat.st_mode & 0o7777)
+    except OSError as exc:
+        logger.warning("Restauration permissions impossible sur %s : %s", path, exc)
+    try:
+        os.utime(path, (src_stat.st_atime, src_stat.st_mtime))
+    except OSError as exc:
+        logger.warning("Restauration mtime impossible sur %s : %s", path, exc)
+
+
+def restore_from_trash(trashed_path: str, original_path: str, transcoded_path: str) -> None:
+    """Remet l'original à sa place depuis la corbeille et supprime la version
+    transcodée (§9.5.8). Refuse d'écraser un autre fichier que celle-ci."""
     if not os.path.exists(trashed_path):
         raise ReplaceError(f"fichier introuvable en corbeille : {trashed_path}")
-    if os.path.exists(original_path):
-        raise ReplaceError(
-            f"{original_path} existe déjà — supprimer/déplacer la version transcodée d'abord"
-        )
-    os.makedirs(os.path.dirname(original_path), exist_ok=True)
+    if original_path != transcoded_path and os.path.exists(original_path):
+        raise ReplaceError(f"{original_path} existe déjà : restauration refusée")
     try:
         os.rename(trashed_path, original_path)
     except OSError:
-        shutil.copy2(trashed_path, original_path)
+        # Corbeille sur un autre filesystem : copie à côté, puis rename atomique
+        staged = f"{original_path}.restauration"
+        shutil.copy2(trashed_path, staged)
+        _fsync_file(staged)
+        os.rename(staged, original_path)
         os.unlink(trashed_path)
+    if transcoded_path != original_path:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(transcoded_path)
+    with contextlib.suppress(OSError):
+        os.rmdir(os.path.dirname(trashed_path))
     _fsync_dir(os.path.dirname(original_path))
 
 

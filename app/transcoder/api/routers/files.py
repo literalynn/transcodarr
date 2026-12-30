@@ -17,7 +17,7 @@ from transcoder.core.queue import (
 )
 from transcoder.db import get_db
 from transcoder.enums import MediaStatus
-from transcoder.models import Job, MediaFile
+from transcoder.models import Job, Library, MediaFile
 
 router = APIRouter(prefix="/files", tags=["files"])
 
@@ -62,8 +62,9 @@ async def list_files(
     if order == "queue":
         # Même ordre que le claim des workers (§5.2) : ce que l'onglet
         # « En attente » affiche est ce qui partira en premier
-        stmt = stmt.order_by(
+        stmt = stmt.join(Library, Library.id == MediaFile.library_id).order_by(
             MediaFile.manual_rank.asc().nulls_last(),
+            Library.priority.desc(),
             MediaFile.estimated_gain_bytes.desc().nulls_last(),
             MediaFile.mtime.desc(),
         )

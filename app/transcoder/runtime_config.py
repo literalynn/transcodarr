@@ -7,6 +7,7 @@ modification ne nécessite de redémarrage (§3).
 
 from __future__ import annotations
 
+import datetime
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,7 +23,6 @@ class RuntimeConfig:
 
     ffmpeg_path: str
     ffprobe_path: str
-    dovi_tool_path: str
     mkvpropedit_path: str
     tmp_strategy: str
     tmp_dir: str
@@ -41,7 +41,6 @@ class RuntimeConfig:
     validation_decode: str
     max_retries: int
     early_abort_no_gain: bool
-    progress_snapshot_interval_s: int
     # Pré-vol (core/preflight.py) : écarter les encodages sans gain prévisible
     # et tester le décodage de la source avant de lancer le GPU
     preflight_gain_check: bool
@@ -52,6 +51,9 @@ class RuntimeConfig:
     jellyfin_api_key: str | None
     # Workers CPU des bibliothèques musique (0 = musique en attente)
     audio_workers: int = 2
+    # Heures calmes « HH:MM » (heure locale du serveur) : aucun nouveau job entre les deux
+    quiet_start: str | None = None
+    quiet_end: str | None = None
 
 
 def _str(values: dict[str, Any], key: str, default: str) -> str:
@@ -84,7 +86,6 @@ def config_from_values(values: dict[str, Any]) -> RuntimeConfig:
     return RuntimeConfig(
         ffmpeg_path=_str(values, "ffmpeg_path", "/usr/lib/jellyfin-ffmpeg/ffmpeg"),
         ffprobe_path=_str(values, "ffprobe_path", "/usr/lib/jellyfin-ffmpeg/ffprobe"),
-        dovi_tool_path=_str(values, "dovi_tool_path", "/usr/local/bin/dovi_tool"),
         mkvpropedit_path=_str(values, "mkvpropedit_path", "/usr/bin/mkvpropedit"),
         tmp_strategy=_str(values, "tmp_strategy", "sibling"),
         tmp_dir=_str(values, "tmp_dir", "/data/tmp"),
@@ -103,14 +104,32 @@ def config_from_values(values: dict[str, Any]) -> RuntimeConfig:
         validation_decode=_str(values, "validation_decode", "full"),
         max_retries=_int(values, "max_retries", 2),
         early_abort_no_gain=_bool(values, "early_abort_no_gain", True),
-        progress_snapshot_interval_s=_int(values, "progress_snapshot_interval_s", 10),
         preflight_gain_check=_bool(values, "preflight_gain_check", True),
         preflight_decode_check=_bool(values, "preflight_decode_check", True),
         auto_fallback=_bool(values, "auto_fallback", True),
         jellyfin_url=_opt_str(values, "jellyfin_url"),
         jellyfin_api_key=_opt_str(values, "jellyfin_api_key"),
         audio_workers=_int(values, "audio_workers", 2),
+        quiet_start=_opt_str(values, "quiet_start"),
+        quiet_end=_opt_str(values, "quiet_end"),
     )
+
+
+def quiet_until(
+    config: RuntimeConfig, now: datetime.datetime | None = None
+) -> datetime.datetime | None:
+    """Fin des heures calmes en cours, None en dehors. La plage peut passer minuit."""
+    if not config.quiet_start or not config.quiet_end:
+        return None
+    now = now or datetime.datetime.now().astimezone()
+    start = datetime.time.fromisoformat(config.quiet_start)
+    end = datetime.time.fromisoformat(config.quiet_end)
+    current = now.time()
+    inside = start <= current < end if start <= end else (current >= start or current < end)
+    if not inside:
+        return None
+    day = now.date() + datetime.timedelta(days=1 if current >= end else 0)
+    return datetime.datetime.combine(day, end).astimezone(now.tzinfo)
 
 
 async def load_runtime_config(session: AsyncSession) -> RuntimeConfig:

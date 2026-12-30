@@ -102,8 +102,7 @@ else
     ko "ffmpeg not found"
 fi
 
-echo "== dovi_tool / mkvpropedit =="
-command -v dovi_tool >/dev/null && ok "dovi_tool $(dovi_tool --version 2>/dev/null | awk '{print $2}')" || info "dovi_tool missing (normal on the host, required in the container)"
+echo "== mkvpropedit =="
 command -v mkvpropedit >/dev/null && ok "mkvpropedit present" || info "mkvpropedit missing (normal on the host, required in the container)"
 
 echo

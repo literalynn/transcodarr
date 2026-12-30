@@ -187,7 +187,9 @@ async def extract_cover(ffmpeg_path: str, path: str, stream_index: int) -> bytes
     try:
         proc = await asyncio.create_subprocess_exec(
             ffmpeg_path, "-hide_banner", "-nostdin", "-v", "error",
-            "-i", path, "-map", f"0:{stream_index}", "-c", "copy", "-f", "image2pipe", "-",
+            "-i", path, "-map", f"0:{stream_index}", "-c", "copy",
+            "-frames:v", "1",  # sans cette limite, tout le fichier est lu
+            "-f", "image2pipe", "-",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             stdin=asyncio.subprocess.DEVNULL,

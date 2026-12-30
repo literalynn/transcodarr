@@ -254,7 +254,8 @@ export interface paths {
         put?: never;
         /**
          * Reorder
-         * @description Priorité manuelle (drag §7.2) : l'ordre reçu devient manual_rank 1..N.
+         * @description Priorité manuelle (drag §7.2) : l'ordre reçu devient manual_rank 1..N, devant
+         *     les fichiers déjà classés qu'il ne cite pas (l'UI n'en affiche qu'une partie).
          */
         post: operations["reorder_api_v1_queue_reorder_post"];
         delete?: never;
@@ -291,6 +292,27 @@ export interface paths {
         get: operations["job_detail_api_v1_jobs__job_id__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/jobs/{job_id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restore Original
+         * @description Remet l'original depuis la corbeille à la place de la version transcodée.
+         *     Le fichier passe en « ignoré » : sinon le prochain scan le réencoderait.
+         */
+        post: operations["restore_original_api_v1_jobs__job_id__restore_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -535,7 +557,7 @@ export interface paths {
         };
         /**
          * Summary
-         * @description KPIs du dashboard : traités/total, Go récupérés, gain moyen, débit, ETA.
+         * @description KPIs du dashboard : traités/total, Go récupérés, ETA.
          */
         get: operations["summary_api_v1_stats_summary_get"];
         put?: never;
@@ -575,7 +597,7 @@ export interface paths {
         };
         /**
          * Codecs
-         * @description Répartition des codecs avant/après (donut §7.4) : codec vidéo, ou
+         * @description Répartition des codecs actuels (donut §7.4) : codec vidéo, ou
          *     codec audio pour les bibliothèques musique.
          */
         get: operations["codecs_api_v1_stats_codecs_get"];
@@ -778,6 +800,26 @@ export interface paths {
         };
         /** Health */
         get: operations["health_api_v1_health_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/scans": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Scans
+         * @description Scan en cours, prochain scan et dernier bilan de chaque bibliothèque.
+         */
+        get: operations["scans_api_v1_scans_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1034,6 +1076,8 @@ export interface components {
             workers: number;
             /** Dry Run Global */
             dry_run_global: boolean;
+            /** Timezone */
+            timezone: string;
             /**
              * Version
              * @default dev
@@ -1122,6 +1166,11 @@ export interface components {
             diagnostics?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Restorable
+             * @default false
+             */
+            restorable?: boolean;
         };
         /** JobOut */
         JobOut: {
@@ -1349,6 +1398,14 @@ export interface components {
              */
             clear_dry_run?: boolean;
         };
+        /** LibraryScan */
+        LibraryScan: {
+            /** Library Id */
+            library_id: number;
+            /** Next Run At */
+            next_run_at: string | null;
+            last: components["schemas"]["ScanSummary"] | null;
+        };
         /**
          * MediaFileDetail
          * @description Fichier + toutes ses tentatives (suivi des échecs et replis).
@@ -1556,6 +1613,10 @@ export interface components {
             active: components["schemas"]["ActiveJob"][];
             /** Waiting Count */
             waiting_count: number;
+            /** Failed Count */
+            failed_count: number;
+            /** Quiet Until */
+            quiet_until?: string | null;
         };
         /** ReorderRequest */
         ReorderRequest: {
@@ -1580,12 +1641,59 @@ export interface components {
             /** File Ids */
             file_ids?: number[] | null;
         };
+        /** ScanRunning */
+        ScanRunning: {
+            /** Library Id */
+            library_id: number;
+            /** Name */
+            name: string;
+            /**
+             * Phase
+             * @enum {string}
+             */
+            phase: "listing" | "checking";
+            /** Done */
+            done: number;
+            /** Total */
+            total: number;
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+        };
+        /** ScanSummary */
+        ScanSummary: {
+            /**
+             * Finished At
+             * Format: date-time
+             */
+            finished_at: string;
+            /** Duration S */
+            duration_s: number;
+            /** Scanned */
+            scanned: number;
+            /** New */
+            new: number;
+            /** Queued */
+            queued: number;
+            /** Removed */
+            removed: number;
+            /** Errors */
+            errors: number;
+        };
         /** ScanTriggered */
         ScanTriggered: {
             /** Started */
             started: boolean;
             /** Library Id */
             library_id: number;
+        };
+        /** ScansOut */
+        ScansOut: {
+            running: components["schemas"]["ScanRunning"] | null;
+            /** Libraries */
+            libraries: components["schemas"]["LibraryScan"][];
         };
         /** SettingsOut */
         SettingsOut: {
@@ -2235,6 +2343,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JobDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    restore_original_api_v1_jobs__job_id__restore_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResult"];
                 };
             };
             /** @description Validation Error */
@@ -3049,6 +3188,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HealthOut"];
+                };
+            };
+        };
+    };
+    scans_api_v1_scans_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScansOut"];
                 };
             };
         };

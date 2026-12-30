@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -79,7 +80,6 @@ def _runtime_config(tmp_path: Path) -> RuntimeConfig:
     return RuntimeConfig(
         ffmpeg_path=FFMPEG,
         ffprobe_path=FFPROBE,
-        dovi_tool_path="/nonexistent",
         mkvpropedit_path="/nonexistent",
         tmp_strategy="sibling",
         tmp_dir=str(tmp_path / "tmp"),
@@ -98,7 +98,6 @@ def _runtime_config(tmp_path: Path) -> RuntimeConfig:
         validation_decode="full",
         max_retries=2,
         early_abort_no_gain=False,  # mire courte : la projection serait bruitée
-        progress_snapshot_interval_s=1,
         preflight_gain_check=True,
         preflight_decode_check=True,
         auto_fallback=True,
@@ -230,7 +229,6 @@ async def test_claim_process_validate_replace(tmp_path: Path) -> None:
             ffprobe_ok=True,
             libplacebo=False,
             libplacebo_dv=False,
-            dovi_tool_ok=False,
             mkvpropedit_ok=False,
             gpus=[gpu_cap],
         )
@@ -321,12 +319,15 @@ async def test_claim_process_validate_replace(tmp_path: Path) -> None:
         await dispose_engine()
 
 
-async def test_music_final_path_held_by_stale_row(tmp_path: Path) -> None:
+async def test_music_final_path_held_by_stale_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """FLAC → Opus alors qu'une fiche périmée occupe déjà le chemin .opus (prod,
     10/30 : .opus remplacé par un nouveau FLAC de Lidarr avant le scan). Le job
     était annulé par la contrainte d'unicité alors que le fichier était remplacé."""
     from sqlalchemy import select
 
+    import transcoder.core.queue as queue_module
     from transcoder.core.audio import MUSIC_EXTENSIONS
     from transcoder.core.capabilities import Capabilities
     from transcoder.core.dovi import DvCapabilities
@@ -395,11 +396,32 @@ async def test_music_final_path_held_by_stale_row(tmp_path: Path) -> None:
                 ffprobe_ok=True,
                 libplacebo=False,
                 libplacebo_dv=False,
-                dovi_tool_ok=False,
                 mkvpropedit_ok=False,
                 gpus=[],
             )
         )
+        work = await qm._claim([], MediaType.MUSIC)
+        assert work is not None and work.media_id == media_id
+
+        # Annulé pendant la validation : l'original était quand même remplacé
+        real_validate = queue_module.validate_audio_output
+
+        async def cancelled_meanwhile(*args: Any, **kwargs: Any) -> Any:
+            assert qm.cancel_job(work.job_id)
+            return await real_validate(*args, **kwargs)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(queue_module, "validate_audio_output", cancelled_meanwhile)
+            await qm._process_audio(work, 0, config)
+        assert [p.name for p in (root / "Album").rglob("*")] == ["01.flac"]
+        async with session_scope() as session:
+            cancelled = await session.get(Job, work.job_id)
+            assert cancelled is not None and cancelled.state is JobState.CANCELLED
+            await session.delete(cancelled)
+            row = await session.get(MediaFile, media_id)
+            assert row is not None and row.status is MediaStatus.PENDING
+            row.status, row.manual_rank = MediaStatus.QUEUED, 0
+
         work = await qm._claim([], MediaType.MUSIC)
         assert work is not None and work.media_id == media_id
         await qm._process_audio(work, 0, config)
@@ -465,12 +487,13 @@ async def test_scan_off_loop_keeps_rows_renamed_meanwhile(
     real_walk, real_stat = scanner._walk_media_files, os.stat
     stat_on_loop: list[str] = []
 
-    def walk_during_a_job(root: str) -> list[str]:
-        paths = real_walk(root)
+    def walk_during_a_job(root: str, *args: Any) -> dict[str, scanner.FileStat]:
+        before = real_walk(root, *args)
         walked.set()
         # Sur la boucle, le job ci-dessous ne pourrait pas avancer
         assert renamed.wait(timeout=10), "parcours sur la boucle asyncio"
-        return [paths[0], real_walk(root)[1]]
+        after = real_walk(root, *args)
+        return {str(flacs[0]): before[str(flacs[0])], str(opus[1]): after[str(opus[1])]}
 
     def spy_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
         if str(path).startswith(str(media_dir)):
@@ -562,5 +585,266 @@ async def test_gain_by_bucket_is_weighted_by_job_count(tmp_path: Path) -> None:
             {"resolution": "2160p", "codec": codec, "avg_gain_percent": 50.0, "count": 1},
             {"resolution": "1080p", "codec": codec, "avg_gain_percent": 35.0, "count": 4},
         ]
+    finally:
+        await dispose_engine()
+
+
+async def test_scan_of_unmounted_share_keeps_every_row(tmp_path: Path) -> None:
+    """Partage démonté : dossier présent mais vide. Le scan effaçait toutes les
+    fiches de la bibliothèque et leur historique."""
+    from sqlalchemy import func, select
+
+    from transcoder.core.dovi import DvCapabilities
+    from transcoder.core.scanner import scan_library
+    from transcoder.db import dispose_engine, get_session_factory
+    from transcoder.enums import MediaStatus
+    from transcoder.models import Library, MediaFile
+
+    media_dir = tmp_path / "Films"
+    media_dir.mkdir()
+    try:
+        async with get_session_factory()() as session:
+            lib = Library(name=f"vide-{uuid.uuid4().hex[:8]}", path=str(media_dir), dry_run=False)
+            session.add(lib)
+            await session.flush()
+            session.add(
+                MediaFile(library_id=lib.id, path=str(media_dir / "a.mkv"), status=MediaStatus.DONE)
+            )
+            await session.commit()
+            result = await scan_library(
+                session, lib, config=_runtime_config(tmp_path),
+                dv_caps=DvCapabilities(libplacebo_dv=False, libplacebo=False),
+            )
+            left = await session.scalar(
+                select(func.count()).select_from(MediaFile).where(MediaFile.library_id == lib.id)
+            )
+            await session.delete(lib)
+            await session.commit()
+        assert (result.removed, len(result.errors), left) == (0, 1, 1)
+    finally:
+        await dispose_engine()
+
+
+async def test_api_stats_scans_settings_and_restore(tmp_path: Path) -> None:
+    """Les requêtes du tableau de bord répondent sur une vraie base, les réglages
+    hors bornes sont refusés et un original revient de la corbeille."""
+    import datetime
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from transcoder import scan_service
+    from transcoder.api import schemas
+    from transcoder.api.routers import files, jobs, queue, stats, system
+    from transcoder.db import dispose_engine, get_session_factory
+    from transcoder.enums import JobState, MediaStatus, MediaType
+    from transcoder.models import Job, Library, MediaFile
+
+    now = datetime.datetime.now(tz=datetime.UTC)
+    music = tmp_path / "Musique"
+    trash = tmp_path / "corbeille" / "1-job1"
+    music.mkdir()
+    trash.mkdir(parents=True)
+    (music / "a.opus").write_bytes(b"N" * 400)
+    (trash / "a.flac").write_bytes(b"O" * 1000)
+    qm: Any = SimpleNamespace(worker_count=lambda: 3, active_jobs=list)
+    try:
+        async with get_session_factory()() as session:  # jamais commité
+            before = await stats.reliability(session=session, days=None)
+            saved = (await stats.summary(session=session, qm=qm))["bytes_saved"]
+            lib = Library(
+                name=f"api-{uuid.uuid4().hex[:8]}", path=str(music), dry_run=False,
+                media_type=MediaType.MUSIC, priority=10_000,
+            )
+            session.add(lib)
+            await session.flush()
+            mf = MediaFile(
+                library_id=lib.id, path=str(music / "a.opus"), status=MediaStatus.DONE,
+                size_bytes=400, audio_codec="opus",
+            )
+            waiting = MediaFile(
+                library_id=lib.id, path=str(music / "b.flac"), status=MediaStatus.QUEUED
+            )
+            session.add_all([mf, waiting])
+            await session.flush()
+
+            def job(state: JobState, **kw: Any) -> Job:
+                return Job(
+                    media_file_id=mf.id, library_id=lib.id, state=state, dry_run=False,
+                    rule_hash="x", finished_at=now, duration_s=Decimal(kw.pop("s", "10")), **kw,
+                )
+
+            done = job(
+                JobState.SUCCESS, strategy="standard", attempt=2, bytes_saved=600,
+                gain_percent=Decimal(60), src_path=str(music / "a.flac"), src_codec="flac",
+                dst_path=str(music / "a.opus"), dst_size_bytes=400, dst_codec="opus",
+                trashed_path=str(trash / "a.flac"), ffmpeg_cmd=["ffmpeg"],
+            )
+            session.add_all([
+                done,
+                job(JobState.SUCCESS, strategy="standard", attempt=1),
+                job(JobState.FAILED, strategy="tolerant", failure_category="mux_other"),
+                job(JobState.SKIPPED_NO_GAIN, strategy="preflight", s="0"),
+                job(JobState.SKIPPED_NO_GAIN, error_message="abandon anticipé : x"),
+            ])
+            await session.flush()
+
+            after = await stats.reliability(session=session, days=None)
+            gained = {k: after["counts"][k] - before["counts"][k] for k in after["counts"]}
+            assert gained == {
+                "success": 2, "failed": 1, "no_gain": 1, "no_gain_early": 1,
+                "no_gain_preflight": 1, "cancelled": 0,
+            }
+            assert after["first_try_success"] - before["first_try_success"] == 1
+            summary = await stats.summary(session=session, qm=qm, media_type=MediaType.MUSIC)
+            assert summary["queued"] >= 1 and summary["eta_s"] > 0
+            assert (await stats.summary(session=session, qm=qm))["bytes_saved"] - saved == 600
+            for endpoint in (stats.savings_over_time, stats.throughput, stats.failures):
+                for days in (None, 1, 365):
+                    assert await endpoint(session=session, days=days)
+            assert await stats.codecs(session=session)
+            assert await stats.progress_by_library(session=session)
+            state = await queue.queue_state(session=session, qm=qm)
+            assert state.waiting_count >= 1 and state.quiet_until is None
+            page = await files.list_files(
+                session=session, status=MediaStatus.QUEUED, order="queue", limit=1, offset=0
+            )
+            assert page.items[0].id == waiting.id  # bibliothèque la plus prioritaire
+
+            # --- Ordre manuel : un fichier déjà classé et non cité passe derrière
+            pinned = MediaFile(
+                library_id=lib.id, path=str(music / "c.flac"), status=MediaStatus.QUEUED,
+                manual_rank=1,
+            )
+            session.add(pinned)
+            await session.flush()
+            await queue.reorder(schemas.ReorderRequest(media_file_ids=[waiting.id]), session)
+            await session.refresh(pinned)
+            await session.refresh(waiting)
+            assert (waiting.manual_rank, pinned.manual_rank) == (1, 2)
+
+            # --- Scans
+            scheduler: Any = SimpleNamespace(next_runs=lambda: {lib.id: now})
+            scan_service.running = {
+                "library_id": lib.id, "name": lib.name, "phase": "listing", "done": 1,
+                "total": 2, "started_at": now,
+            }
+            try:
+                scans = await system.scans(session=session, scheduler=scheduler)
+            finally:
+                scan_service.running = None
+            assert scans.running is not None and scans.running.done == 1
+            assert {s.library_id: s.next_run_at for s in scans.libraries}[lib.id] == now
+
+            # --- Réglages
+            for bad in (
+                {"trash_retention_days": 0}, {"max_concurrent_jobs": None}, {"max_retries": True},
+                {"quiet_start": "25:00"}, {"quiet_end": "7h"},
+            ):
+                with pytest.raises(HTTPException) as refused:
+                    await system.patch_settings(schemas.SettingsPatch(values=bad), session)
+                assert refused.value.status_code == 422
+            good = {"quiet_start": "18:00", "quiet_end": None, "trash_retention_days": 2}
+            out = await system.patch_settings(schemas.SettingsPatch(values=good), session)
+            assert out.values["quiet_start"] == "18:00"
+
+            # --- Restauration : refusée si le fichier a changé, acceptée sinon
+            assert (await jobs.job_detail(done.id, session)).restorable
+            (music / "a.opus").write_bytes(b"nouvelle version")
+            with pytest.raises(HTTPException):
+                await jobs.restore_original(done.id, session)
+            (music / "a.opus").write_bytes(b"N" * 400)
+            assert (await jobs.restore_original(done.id, session)).ok
+            assert (music / "a.flac").read_bytes() == b"O" * 1000
+            assert not (music / "a.opus").exists()
+            assert (mf.path, mf.status) == (str(music / "a.flac"), MediaStatus.IGNORED)
+            assert not (await jobs.job_detail(done.id, session)).restorable
+    finally:
+        await dispose_engine()
+
+
+async def test_schedule_and_workers_follow_api_changes(tmp_path: Path) -> None:
+    """Le planificateur et les workers relisaient la base avant le commit : un cron
+    ou un nombre de workers modifié n'était pris en compte qu'au redémarrage."""
+    from types import SimpleNamespace
+
+    from transcoder.api import schemas
+    from transcoder.api.routers import gpus, libraries
+    from transcoder.db import dispose_engine, session_scope
+    from transcoder.models import Gpu, Library
+
+    crons: list[str | None] = []
+    counts: list[int] = []
+    ids: dict[str, int] = {}
+
+    async def read_cron() -> None:
+        async with session_scope() as other:
+            lib = await other.get(Library, ids["lib"])
+            crons.append(lib.scan_cron if lib else None)
+
+    async def read_count() -> None:
+        async with session_scope() as other:
+            gpu = await other.get(Gpu, ids["gpu"])
+            counts.append(gpu.worker_count if gpu else 0)
+
+    scheduler: Any = SimpleNamespace(reload=read_cron)
+    qm: Any = SimpleNamespace(reload_workers=read_count)
+    try:
+        async with session_scope() as session:
+            lib = Library(name=f"cron-{uuid.uuid4().hex[:8]}", path=str(tmp_path))
+            gpu = Gpu(name="test", drm_node=str(tmp_path / "renderD999"), enabled=False)
+            session.add_all([lib, gpu])
+            await session.flush()
+            ids.update(lib=lib.id, gpu=gpu.id)
+        async with session_scope() as session:
+            patch = schemas.LibraryPatch(scan_cron="5 5 * * *")
+            await libraries.patch_library(ids["lib"], patch, session, scheduler)
+            await gpus.patch_gpu(ids["gpu"], schemas.GpuPatch(worker_count=3), session, qm, qm)
+        async with session_scope() as session:
+            await libraries.delete_library(ids["lib"], session, scheduler)
+            await gpus.delete_gpu(ids["gpu"], session, SimpleNamespace(gpus=[]), qm)  # type: ignore[arg-type]
+        assert crons == ["5 5 * * *", None]
+        assert counts == [3, 0]
+    finally:
+        await dispose_engine()
+
+
+async def test_maintenance_drops_details_of_old_successes_only(tmp_path: Path) -> None:
+    import datetime
+
+    from transcoder.db import dispose_engine, session_scope
+    from transcoder.enums import JobState, MediaStatus
+    from transcoder.models import Job, Library, MediaFile
+    from transcoder.scan_service import run_maintenance
+
+    now = datetime.datetime.now(tz=datetime.UTC)
+    old = now - datetime.timedelta(days=4000)
+    async with session_scope() as session:
+        lib = Library(name=f"purge-{uuid.uuid4().hex[:8]}", path=str(tmp_path))
+        session.add(lib)
+        await session.flush()
+        mf = MediaFile(library_id=lib.id, path=str(tmp_path / "a.mkv"), status=MediaStatus.DONE)
+        session.add(mf)
+        await session.flush()
+        jobs = [
+            Job(
+                media_file_id=mf.id, library_id=lib.id, state=state, dry_run=False, rule_hash="x",
+                finished_at=when, ffmpeg_cmd=["ffmpeg"], bytes_saved=5,
+            )
+            for state, when in (
+                (JobState.SUCCESS, old), (JobState.FAILED, old), (JobState.SUCCESS, now)
+            )
+        ]
+        session.add_all(jobs)
+        await session.flush()
+        ids = [j.id for j in jobs]
+    try:
+        assert (await run_maintenance())["jobs_slimmed"] == 1
+        async with session_scope() as session:
+            rows = [await session.get_one(Job, i) for i in ids]
+            assert [r.ffmpeg_cmd for r in rows] == [None, ["ffmpeg"], ["ffmpeg"]]
+            assert rows[0].bytes_saved == 5
+            await session.delete(await session.get_one(Library, lib.id))
     finally:
         await dispose_engine()

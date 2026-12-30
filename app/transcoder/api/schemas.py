@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -259,6 +259,8 @@ class JobDetail(JobOut):
     log_path: str | None
     validation_report: dict[str, Any] | None
     diagnostics: dict[str, Any] | None = None
+    # Original encore en corbeille : POST /jobs/{id}/restore possible
+    restorable: bool = False
 
 
 class MediaFileDetail(MediaFileOut):
@@ -308,6 +310,39 @@ class QueueState(BaseModel):
     workers: int
     active: list[ActiveJob]
     waiting_count: int
+    failed_count: int
+    # Fin des heures calmes en cours (aucun nouveau job ne démarre)
+    quiet_until: datetime.datetime | None = None
+
+
+class ScanRunning(BaseModel):
+    library_id: int
+    name: str
+    phase: Literal["listing", "checking"]
+    done: int
+    total: int
+    started_at: datetime.datetime
+
+
+class ScanSummary(BaseModel):
+    finished_at: datetime.datetime
+    duration_s: float
+    scanned: int
+    new: int
+    queued: int
+    removed: int
+    errors: int
+
+
+class LibraryScan(BaseModel):
+    library_id: int
+    next_run_at: datetime.datetime | None
+    last: ScanSummary | None
+
+
+class ScansOut(BaseModel):
+    running: ScanRunning | None
+    libraries: list[LibraryScan]
 
 
 class ReorderRequest(BaseModel):
@@ -373,5 +408,7 @@ class HealthOut(BaseModel):
     database: bool
     workers: int
     dry_run_global: bool
+    # Fuseau des crons de scan et des heures calmes
+    timezone: str
     version: str = "dev"
     build_date: str | None = None

@@ -11,20 +11,24 @@ export function JobLogViewer({ jobId, live = true }: { jobId: number; live?: boo
   const { lines, percent, fps, speed } = useJobLogSocket(live ? jobId : null);
   const [staticLines, setStaticLines] = useState<string[]>([]);
   const [search, setSearch] = useState("");
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const logRef = useRef<HTMLDivElement>(null);
+  // Le log défile tout seul tant que l'utilisateur n'est pas remonté dedans
+  const atBottom = useRef(true);
 
   useEffect(() => {
     if (live) return;
     let cancelled = false;
     void fetch(`/api/v1/jobs/${jobId}/log`)
-      .then((r) => r.text())
-      .then((text) => {
-        if (!cancelled) setStaticLines(text.split("\n"));
+      .then((r) => (r.ok ? r.text() : Promise.reject(new Error(String(r.status)))))
+      .then((text) => text.split("\n"))
+      .catch(() => [t("Log indisponible.")])
+      .then((lines) => {
+        if (!cancelled) setStaticLines(lines);
       });
     return () => {
       cancelled = true;
     };
-  }, [jobId, live]);
+  }, [jobId, live, t]);
 
   const allLines = live ? lines : staticLines;
   const visible = useMemo(
@@ -36,8 +40,9 @@ export function JobLogViewer({ jobId, live = true }: { jobId: number; live?: boo
   );
 
   useEffect(() => {
-    if (live) bottomRef.current?.scrollIntoView({ behavior: "instant" as ScrollBehavior });
-  }, [visible.length, live]);
+    const log = logRef.current;
+    if (live && atBottom.current && log) log.scrollTop = log.scrollHeight;
+  }, [visible, live]);
 
   return (
     <div className="flex h-full flex-col gap-2">
@@ -47,6 +52,7 @@ export function JobLogViewer({ jobId, live = true }: { jobId: number; live?: boo
           <Input
             className="pl-7"
             placeholder={t("Rechercher dans le log…")}
+            aria-label={t("Rechercher dans le log…")}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -63,7 +69,15 @@ export function JobLogViewer({ jobId, live = true }: { jobId: number; live?: boo
           <Download className="h-3.5 w-3.5" /> {t("Télécharger")}
         </a>
       </div>
-      <div className="log-viewer max-h-96 flex-1 overflow-auto rounded-md border bg-black/40 p-2 font-mono text-xs leading-relaxed">
+      <div
+        ref={logRef}
+        tabIndex={0}
+        onScroll={(e) => {
+          const { scrollHeight, scrollTop, clientHeight } = e.currentTarget;
+          atBottom.current = scrollHeight - scrollTop - clientHeight < 24;
+        }}
+        className="log-viewer max-h-96 flex-1 overflow-auto rounded-md border bg-black/40 p-2 font-mono text-xs leading-relaxed"
+      >
         {visible.length === 0 ? (
           <span className="text-muted-foreground">{t("(log vide)")}</span>
         ) : (
@@ -73,7 +87,6 @@ export function JobLogViewer({ jobId, live = true }: { jobId: number; live?: boo
             </div>
           ))
         )}
-        <div ref={bottomRef} />
       </div>
     </div>
   );

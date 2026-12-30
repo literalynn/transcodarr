@@ -143,12 +143,14 @@ from transcoder.enums import (
     ResolutionBucket,
 )
 from transcoder.events import event_bus
-from transcoder.models import BitrateRule, Job, JobProgressSnapshot, Library, MediaFile
-from transcoder.runtime_config import RuntimeConfig, load_runtime_config
+from transcoder.models import BitrateRule, Job, Library, MediaFile
+from transcoder.runtime_config import RuntimeConfig, load_runtime_config, quiet_until
 
 logger = logging.getLogger(__name__)
 
-_IDLE_POLL_S = 5.0
+# File vide ou en pause : wake() réveille aussitôt les workers, ce délai ne couvre
+# que ce qui change sans action de l'API (scan, heures calmes, nouvel essai différé)
+_IDLE_POLL_S = 30.0
 # Workers musique lancés au démarrage ; le réglage audio_workers en active 0 à 4, à chaud
 _AUDIO_SLOTS = 4
 # Garde-fou absolu : au-delà, un fichier n'est plus retenté automatiquement
@@ -191,6 +193,9 @@ class _Prepared:
     log_path: str
     gpu_api: GpuApi
     diagnostics: dict[str, Any] = field(default_factory=dict)
+    # Taille relevée à la préparation : une source momentanément illisible en fin
+    # d'encodage passait pour vide, et le fichier pour « sans gain »
+    src_size: int = 0
     # Taille du log du job avant cette tentative : la validation 6b ne lit
     # que la suite (un job repris après crash réutilise le même log)
     log_offset: int = 0
@@ -211,6 +216,7 @@ class _AudioPrepared:
     tmp_path: str
     dry_run: bool
     log_path: str
+    src_size: int
     # Pochette Ogg (METADATA_BLOCK_PICTURE) : fichier ffmetadata à supprimer
     metadata_path: str | None = None
 
@@ -300,6 +306,11 @@ class QueueManager:
         self._cancel_events: dict[int, asyncio.Event] = {}
         self._active_jobs: dict[int, dict[str, Any]] = {}
         self._stopping = asyncio.Event()
+        self._wake = asyncio.Event()
+        # Workers remplacés par reload_workers qui terminent leur encodage
+        self._retired: set[asyncio.Task[None]] = set()
+        # Création et retrait des .transcoder_tmp (jamais entrelacés)
+        self._tmp_dirs = asyncio.Lock()
 
     # ------------------------------------------------------------------
     # Cycle de vie
@@ -309,26 +320,31 @@ class QueueManager:
         pool CPU des bibliothèques musique."""
         await self.stop()
         self._stopping.clear()
+        await self._start_gpu_workers()
+        self._audio_workers = [
+            asyncio.create_task(self._audio_worker_loop(slot), name=f"audio-{slot}")
+            for slot in range(_AUDIO_SLOTS)
+        ]
+
+    async def _start_gpu_workers(self) -> None:
+        workers: list[asyncio.Task[None]] = []
         for gpu_cap in self.capabilities.gpus:
             gpu_row = await self._load_gpu_row(gpu_cap.gpu_id)
             if gpu_row is None or not gpu_row["enabled"]:
                 continue
             for slot in range(gpu_row["worker_count"]):
-                self._workers.append(
+                workers.append(
                     asyncio.create_task(
                         self._worker_loop(gpu_cap, slot),
                         name=f"worker-{gpu_cap.drm_node}-{slot}",
                     )
                 )
-        self._audio_workers = [
-            asyncio.create_task(self._audio_worker_loop(slot), name=f"audio-{slot}")
-            for slot in range(_AUDIO_SLOTS)
-        ]
+        self._workers = workers
         logger.info("Queue démarrée : %d worker(s)", len(self._workers))
 
     async def stop(self) -> None:
         self._stopping.set()
-        tasks = self._workers + self._audio_workers
+        tasks = [*self._workers, *self._audio_workers, *self._retired]
         for t in tasks:
             t.cancel()
         for t in tasks:
@@ -338,8 +354,22 @@ class QueueManager:
         self._audio_workers = []
 
     async def reload_workers(self) -> None:
-        """À appeler quand la config GPU change (workers/enable)."""
-        await self.start()
+        """À appeler quand la config GPU change (workers/enable). Les encodages en
+        cours se terminent : leurs workers s'arrêtent ensuite d'eux-mêmes."""
+        for task in self._workers:
+            self._retired.add(task)
+            task.add_done_callback(self._retired.discard)
+        await self._start_gpu_workers()
+        self.wake()
+
+    def wake(self) -> None:
+        """Du travail est peut-être disponible : les workers en attente vérifient."""
+        self._wake.set()
+        self._wake = asyncio.Event()
+
+    async def _idle(self) -> None:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._wake.wait(), _IDLE_POLL_S)
 
     @staticmethod
     async def _load_gpu_row(gpu_id: int) -> dict[str, Any] | None:
@@ -380,23 +410,27 @@ class QueueManager:
     # Boucle worker
     # ------------------------------------------------------------------
     async def _worker_loop(self, gpu_cap: GpuCapability, slot: int) -> None:
-        while not self._stopping.is_set():
+        while not self._stopping.is_set() and asyncio.current_task() not in self._retired:
             try:
                 async with session_scope() as session:
                     config = await load_runtime_config(session)
                 video_jobs = sum(
                     1 for j in self._active_jobs.values() if j["media_type"] == MediaType.VIDEO.value
                 )
-                if config.queue_paused or video_jobs >= config.max_concurrent_jobs:
-                    await asyncio.sleep(_IDLE_POLL_S)
+                if (
+                    config.queue_paused
+                    or quiet_until(config) is not None
+                    or video_jobs >= config.max_concurrent_jobs
+                ):
+                    await self._idle()
                     continue
                 supported = [c for c in Codec if gpu_cap.supports(c)]
                 if not supported:
-                    await asyncio.sleep(30.0)
+                    await self._idle()
                     continue
                 work = await self._claim(supported)
                 if work is None:
-                    await asyncio.sleep(_IDLE_POLL_S)
+                    await self._idle()
                     continue
                 await self._process(work, gpu_cap, slot, config)
             except asyncio.CancelledError:
@@ -411,12 +445,16 @@ class QueueManager:
             try:
                 async with session_scope() as session:
                     config = await load_runtime_config(session)
-                if config.queue_paused or slot >= config.audio_workers:
-                    await asyncio.sleep(_IDLE_POLL_S)
+                if (
+                    config.queue_paused
+                    or quiet_until(config) is not None
+                    or slot >= config.audio_workers
+                ):
+                    await self._idle()
                     continue
                 work = await self._claim([], MediaType.MUSIC)
                 if work is None:
-                    await asyncio.sleep(_IDLE_POLL_S)
+                    await self._idle()
                     continue
                 await self._process_audio(work, slot, config)
             except asyncio.CancelledError:
@@ -564,7 +602,6 @@ class QueueManager:
             )
 
             # --- Encodage ------------------------------------------------------
-            last_snapshot = 0.0
             last_progress_log = 0.0
             abort_decision: AbortDecision | None = None
             # Abandon anticipé (§5.5.7, early_abort_no_gain) : projection de la
@@ -573,15 +610,15 @@ class QueueManager:
             # projection sous-estime la sortie, l'abandon reste prudent.
             abort_monitor = (
                 EarlyAbortMonitor(
-                    src_size_bytes=os.path.getsize(probe.path),
+                    src_size_bytes=prep.src_size,
                     min_gain_percent=prep.min_gain_percent,
                 )
-                if config.early_abort_no_gain and not work.forced and os.path.exists(probe.path)
+                if config.early_abort_no_gain and not work.forced
                 else None
             )
 
             async def on_progress(u: ProgressUpdate) -> None:
-                nonlocal last_snapshot, last_progress_log, abort_decision
+                nonlocal last_progress_log, abort_decision
                 if abort_monitor is not None and abort_decision is None:
                     abort_decision = abort_monitor.update(u.percent, u.total_size_bytes)
                     if abort_decision is not None:
@@ -616,9 +653,6 @@ class QueueManager:
                 }
                 event_bus.publish_queue({**progress_event, "job_id": job_id})
                 event_bus.publish_log(job_id, progress_event)
-                if now_mono - last_snapshot >= config.progress_snapshot_interval_s:
-                    last_snapshot = now_mono
-                    await self._save_snapshot(job_id, u)
 
             async def on_log(line: str) -> None:
                 event_bus.publish_log(job_id, {"type": "log", "line": line})
@@ -639,11 +673,8 @@ class QueueManager:
                 result.avg_fps,
                 result.avg_speed,
             )
-            if prep.intermediate_path and (
-                abort_decision is not None or result.cancelled or result.exit_code != 0
-            ):
-                with contextlib.suppress(OSError):
-                    os.unlink(prep.intermediate_path)
+            if abort_decision is not None or result.cancelled or result.exit_code != 0:
+                await _unlink(prep.intermediate_path)
             if abort_decision is not None:
                 await self._finalize_early_no_gain(
                     work, rule, prep.tmp_path, result.log_tail, result.exit_code, abort_decision
@@ -657,15 +688,13 @@ class QueueManager:
             if result.exit_code == 0 and prep.mkvmerge_cmd and prep.intermediate_path:
                 self._set_phase(job_id, "assemblage mkvmerge (pistes d'origine recopiées)")
                 merge_code, merge_output = await run_mkvmerge(prep.mkvmerge_cmd)
-                with contextlib.suppress(OSError):
-                    os.unlink(prep.intermediate_path)
+                await _unlink(prep.intermediate_path)
                 with contextlib.suppress(OSError):
                     with open(prep.log_path, "a", encoding="utf-8") as fh:
                         fh.write("# mkvmerge : " + " ".join(prep.mkvmerge_cmd) + "\n")
                         fh.write(merge_output[-8000:] + "\n")
                 if merge_code >= 2:
-                    with contextlib.suppress(OSError):
-                        os.unlink(prep.tmp_path)
+                    await _unlink(prep.tmp_path)
                     await self._record_failure(
                         work,
                         Failure(
@@ -699,12 +728,7 @@ class QueueManager:
                 and self.capabilities.mkvpropedit_ok
             ):
                 self._set_phase(job_id, "injection des métadonnées HDR10")
-                meta = await resolve_output_hdr10_metadata(
-                    probe,
-                    ffmpeg_path=config.ffmpeg_path,
-                    dovi_tool_path=config.dovi_tool_path,
-                    tmp_dir=config.tmp_dir,
-                )
+                meta = resolve_output_hdr10_metadata(probe)
                 await inject_hdr10_metadata_mkv(
                     prep.tmp_path, meta, mkvpropedit_path=config.mkvpropedit_path
                 )
@@ -739,12 +763,11 @@ class QueueManager:
                     last_decode_log = now_mono
                     logger.info("Job %d : validation — décodage d'intégrité %.0f%%", job_id, percent)
 
-            src_size = os.path.getsize(probe.path) if os.path.exists(probe.path) else 0
             report = await validate_output(
                 ffmpeg_path=config.ffmpeg_path,
                 ffprobe_path=config.ffprobe_path,
                 src_probe=probe,
-                src_size_bytes=src_size,
+                src_size_bytes=prep.src_size,
                 dst_path=prep.tmp_path,
                 exit_code=result.exit_code,
                 plan=plan,
@@ -761,6 +784,10 @@ class QueueManager:
                 on_decode_progress=on_decode_progress,
             )
 
+            if cancel_event.is_set():
+                # Annulé pendant la validation : l'original n'est pas remplacé
+                await self._finalize_cancelled(work, result.log_tail, result.exit_code)
+                return
             self._set_phase(job_id, "finalisation")
             await self._finalize(
                 work=work,
@@ -786,28 +813,50 @@ class QueueManager:
                 config=config,
                 gpu_cap=gpu_cap,
             )
-            for leftover in (tmp_path, intermediate_path):
-                if leftover and os.path.exists(leftover):
-                    with contextlib.suppress(OSError):
-                        os.unlink(leftover)
+            await _unlink(tmp_path, intermediate_path)
         finally:
             self._cancel_events.pop(job_id, None)
             info = self._active_jobs.pop(job_id, None)
             if info is not None:
                 event_bus.publish_queue({"type": "job_finished", "job_id": job_id})
-                self._release_tmp_dir(info["path"])
+                await self._release_tmp_dir(info["path"])
 
-    def _release_tmp_dir(self, src_path: str) -> None:
+    async def _release_tmp_dir(self, src_path: str) -> None:
         """Retire le .transcoder_tmp vide du dossier source en fin de job, sauf
         si un autre job actif travaille dans le même dossier (pistes d'un album
-        en parallèle). Volontairement synchrone, comme make_tmp_path : les deux
-        ne peuvent pas s'entrelacer sur la boucle asyncio."""
+        en parallèle)."""
         if not src_path:
             return
         src_dir = os.path.dirname(src_path)
-        if any(os.path.dirname(j["path"]) == src_dir for j in self._active_jobs.values()):
-            return
-        remove_empty_tmp_dir(src_dir)
+        async with self._tmp_dirs:
+            if any(os.path.dirname(j["path"]) == src_dir for j in self._active_jobs.values()):
+                return
+            await asyncio.to_thread(remove_empty_tmp_dir, src_dir)
+
+    async def _reserve_output(
+        self,
+        src_path: str,
+        *,
+        library_path: str,
+        container: Container | AudioContainer,
+        dry_run: bool,
+        config: RuntimeConfig,
+    ) -> tuple[os.stat_result, str]:
+        """État de la source et chemin de sortie. Lève DiskSpaceError."""
+
+        def reserve() -> tuple[os.stat_result, str]:
+            st = os.stat(src_path)
+            return st, _output_path(
+                src_path,
+                library_path=library_path,
+                container=container,
+                dry_run=dry_run,
+                needed_bytes=st.st_size,
+                config=config,
+            )
+
+        async with self._tmp_dirs:
+            return await asyncio.to_thread(reserve)
 
     async def _prepare(
         self,
@@ -850,6 +899,8 @@ class QueueManager:
                 min_gain_percent=float(library.min_gain_percent),
                 dry_run=library.dry_run,
             )
+            dry_run = lib.dry_run if lib.dry_run is not None else config.dry_run_global
+            job.dry_run = dry_run  # avant le pré-vol : un fichier écarté s'affichait « DRY »
             rules = list(
                 (
                     await session.execute(
@@ -945,7 +996,7 @@ class QueueManager:
                     duration_for_gain = timeline.duration_s
             prediction = predict_gain(
                 src_video_kbps=probe.video_bitrate_kbps,
-                size_bytes=os.path.getsize(src_path),
+                size_bytes=await asyncio.to_thread(os.path.getsize, src_path),
                 duration_s=duration_for_gain,
                 target_kbps=rule.target_kbps,
                 min_gain_percent=lib.min_gain_percent,
@@ -1011,28 +1062,24 @@ class QueueManager:
                 Failure(FailureCategory.SOURCE_UNREADABLE, "aucune piste vidéo à réencoder")
             )
 
-        dry_run = lib.dry_run if lib.dry_run is not None else config.dry_run_global
-
         # --- 9. Espace disque (§5.6) — estimation prudente : taille source -----------------------
         # Taille ET date relevées maintenant : référence de la garde anti-upgrade.
         # La date enregistrée au dernier scan ne convient pas : un autre service
         # peut retoucher le fichier entre le scan et le job (constaté en prod)
         # et la garde annulait alors à tort un encodage valide.
-        src_stat = os.stat(src_path)
-        src_size = src_stat.st_size
         try:
-            tmp_path = _output_path(
+            src_stat, tmp_path = await self._reserve_output(
                 src_path,
                 library_path=lib.path,
                 container=lib.container,
                 dry_run=dry_run,
-                needed_bytes=src_size,
                 config=config,
             )
         except DiskSpaceError as exc:
             report.add("disque", "error", str(exc))
             raise await abort(Failure(FailureCategory.DISK_SPACE, str(exc))) from None
         report.add("disque", "ok", "espace libre suffisant")
+        src_size = src_stat.st_size
 
         # --- 10. Assemblage mkvmerge (repli) ------------------------------------------------------
         ffmpeg_plan = stream_plan
@@ -1128,7 +1175,6 @@ class QueueManager:
             if job is None or mf is None:
                 raise _PrepareAbort()
             job.state = JobState.RUNNING
-            job.dry_run = dry_run
             job.rule_hash = rule.rule_hash
             job.gpu_id = gpu_cap.gpu_id
             job.worker_slot = slot
@@ -1170,6 +1216,7 @@ class QueueManager:
             log_path=log_path,
             gpu_api=gpu_api,
             diagnostics=diagnostics,
+            src_size=src_size,
             log_offset=log_offset,
             intermediate_path=intermediate_path,
             mkvmerge_cmd=mkvmerge_cmd,
@@ -1265,13 +1312,17 @@ class QueueManager:
                 ffmpeg_path=config.ffmpeg_path,
                 ffprobe_path=config.ffprobe_path,
                 src_probe=probe,
-                src_size_bytes=os.path.getsize(probe.path) if os.path.exists(probe.path) else 0,
+                src_size_bytes=prep.src_size,
                 dst_path=prep.tmp_path,
                 exit_code=result.exit_code,
                 target=target,
                 min_gain_percent=prep.min_gain_percent,
                 on_check=on_check,
             )
+            if cancel_event.is_set():
+                # Annulé pendant la validation : l'original n'est pas remplacé
+                await self._finalize_cancelled(work, result.log_tail, result.exit_code)
+                return
             self._set_phase(job_id, "finalisation")
             await self._finalize(
                 work=work,
@@ -1297,18 +1348,16 @@ class QueueManager:
                 config=config,
                 gpu_cap=None,
             )
-            if prep is not None and os.path.exists(prep.tmp_path):
-                with contextlib.suppress(OSError):
-                    os.unlink(prep.tmp_path)
+            if prep is not None:
+                await _unlink(prep.tmp_path)
         finally:
-            if prep is not None and prep.metadata_path:
-                with contextlib.suppress(OSError):
-                    os.unlink(prep.metadata_path)
+            if prep is not None:
+                await _unlink(prep.metadata_path)
             self._cancel_events.pop(job_id, None)
             info = self._active_jobs.pop(job_id, None)
             if info is not None:
                 event_bus.publish_queue({"type": "job_finished", "job_id": job_id})
-                self._release_tmp_dir(info["path"])
+                await self._release_tmp_dir(info["path"])
 
     async def _prepare_audio(
         self, work: _ClaimedWork, slot: int, config: RuntimeConfig
@@ -1342,6 +1391,9 @@ class QueueManager:
             )
             min_gain_percent = float(library.min_gain_percent)
             dry_run = library.dry_run if library.dry_run is not None else config.dry_run_global
+            await session.execute(
+                update(Job).where(Job.id == work.job_id).values(dry_run=dry_run)
+            )
         info = self._active_jobs.get(work.job_id)
         if info is not None:
             info["path"] = src_path
@@ -1373,14 +1425,12 @@ class QueueManager:
             f"{(probe.duration_s or 0) / 60:.1f} min, {probe.format_name or '?'}",
         )
 
-        src_stat = os.stat(src_path)
         try:
-            tmp_path = _output_path(
+            src_stat, tmp_path = await self._reserve_output(
                 src_path,
                 library_path=library_path,
                 container=target.container,
                 dry_run=dry_run,
-                needed_bytes=src_stat.st_size,
                 config=config,
             )
         except DiskSpaceError as exc:
@@ -1397,7 +1447,10 @@ class QueueManager:
             if data is None:
                 report.add("pochette", "warning", "extraction impossible (contrôle 6 en échec)")
             else:
-                metadata_path = tmp_path + ".ffmeta"
+                # Disque local : inutile d'envoyer la pochette sur le partage
+                metadata_path = os.path.join(
+                    config.tmp_dir, os.path.basename(tmp_path) + ".ffmeta"
+                )
                 block = picture_block(
                     data,
                     mime=COVER_MIME[cover["codec_name"]],
@@ -1447,7 +1500,6 @@ class QueueManager:
             if job is None:
                 raise _PrepareAbort()
             job.state = JobState.RUNNING
-            job.dry_run = dry_run
             job.rule_hash = target.rule_hash
             job.gpu_id = None
             job.worker_slot = slot
@@ -1476,6 +1528,7 @@ class QueueManager:
             tmp_path=tmp_path,
             dry_run=dry_run,
             log_path=log_path,
+            src_size=src_stat.st_size,
             metadata_path=metadata_path,
         )
 
@@ -1496,19 +1549,6 @@ class QueueManager:
                 mf_row.status = MediaStatus.SKIPPED_POLICY
                 mf_row.last_error = reason
                 _reset_series(mf_row)
-
-    async def _save_snapshot(self, job_id: int, u: ProgressUpdate) -> None:
-        with contextlib.suppress(Exception):
-            async with session_scope() as session:
-                session.add(
-                    JobProgressSnapshot(
-                        job_id=job_id,
-                        percent=decimal.Decimal(f"{u.percent:.2f}") if u.percent else None,
-                        fps=decimal.Decimal(f"{u.fps:.2f}") if u.fps else None,
-                        speed=decimal.Decimal(f"{u.speed:.2f}") if u.speed else None,
-                        bitrate_kbps=int(u.bitrate_kbps) if u.bitrate_kbps else None,
-                    )
-                )
 
     async def _set_job_state(self, job_id: int, state: JobState) -> None:
         async with session_scope() as session:
@@ -1668,8 +1708,7 @@ class QueueManager:
         de gain : même issue que le contrôle 7 (§5.5.7) — original conservé,
         fichier marqué traité pour ne pas être retenté, temporaire supprimé.
         Les chiffres de la décision restent dans le job (audit)."""
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_path)
+        await _unlink(tmp_path)
         async with session_scope() as session:
             job = await session.get(Job, work.job_id)
             mf = await session.get(MediaFile, work.media_id)
@@ -1697,6 +1736,7 @@ class QueueManager:
     async def _finalize_cancelled(
         self, work: _ClaimedWork, log_tail: str, exit_code: int
     ) -> None:
+        leftover: str | None = None
         async with session_scope() as session:
             job = await session.get(Job, work.job_id)
             mf = await session.get(MediaFile, work.media_id)
@@ -1706,13 +1746,13 @@ class QueueManager:
                 job.error_message = "annulé par l'utilisateur"
                 job.log_tail = log_tail
                 job.finished_at = _now()
-                if job.dst_path and os.path.exists(job.dst_path) and job.dst_path != job.src_path:
-                    with contextlib.suppress(OSError):
-                        os.unlink(job.dst_path)
+                if job.dst_path != job.src_path:
+                    leftover = job.dst_path
             if mf is not None:
                 mf.status = MediaStatus.PENDING
                 # Annulation volontaire : ne compte pas comme une tentative
                 mf.attempt_count = max(0, mf.attempt_count - 1)
+        await _unlink(leftover)
         event_bus.publish_queue({"type": "job_cancelled", "job_id": work.job_id})
 
     async def _finalize(
@@ -1736,7 +1776,9 @@ class QueueManager:
         """Applique l'issue de la validation : succès/remplacement, no-gain, échec."""
         dst_probe: MediaProbe | None = report.dst_probe
         music = isinstance(container, AudioContainer)
-        dst_size = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else None
+        dst_size: int | None = None
+        with contextlib.suppress(OSError):
+            dst_size = await asyncio.to_thread(os.path.getsize, tmp_path)
 
         async with session_scope() as session:
             job = await session.get(Job, work.job_id)
@@ -1744,7 +1786,8 @@ class QueueManager:
             if job is None or mf is None:
                 return
             job.exit_code = exit_code
-            job.log_tail = run_log_tail
+            # Réussi : le fichier de log suffit, inutile de le doubler en base
+            job.log_tail = None if report.outcome is ValidationOutcome.PASSED else run_log_tail
             job.avg_fps = decimal.Decimal(f"{avg_fps:.2f}") if avg_fps else None
             job.avg_speed = decimal.Decimal(f"{avg_speed:.2f}") if avg_speed else None
             job.validation_report = report.as_dict()
@@ -1779,8 +1822,7 @@ class QueueManager:
             )
             if outcome is ValidationOutcome.NO_GAIN:
                 # §5.5.7 : original conservé, fichier marqué traité
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
+                await _unlink(tmp_path)
                 job.state = JobState.SKIPPED_NO_GAIN
                 job.dst_path = None
                 mf.status = MediaStatus.SKIPPED_NO_GAIN
@@ -1794,8 +1836,7 @@ class QueueManager:
 
             if outcome is ValidationOutcome.FAILED:
                 if not dry_run or os.path.dirname(tmp_path) != config.dry_run_out_dir:
-                    with contextlib.suppress(OSError):
-                        os.unlink(tmp_path)
+                    await _unlink(tmp_path)
                 failed = report.failed_check
                 failure = classify_validation_failure(
                     failed.name if failed else "unknown",
@@ -1848,7 +1889,7 @@ class QueueManager:
             # écraserait la nouvelle version par l'encodage de l'ancienne.
             # On vérifie que la source est identique à ce qui a été sondé.
             try:
-                current = os.stat(mf.path)
+                current = await asyncio.to_thread(os.stat, mf.path)
                 src_changed = current.st_size != job.src_size_bytes or (
                     job.src_mtime is not None
                     and abs(current.st_mtime - job.src_mtime.timestamp()) >= 1.0
@@ -1856,8 +1897,7 @@ class QueueManager:
             except OSError:
                 src_changed = True  # source disparue : ne surtout pas écrire
             if src_changed:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
+                await _unlink(tmp_path)
                 reason = (
                     "source modifiée pendant l'encodage (upgrade *arr probable) : "
                     "remplacement annulé, le nouveau fichier sera re-traité au scan"
@@ -2057,7 +2097,16 @@ def _output_path(
     )
 
 
+async def _unlink(*paths: str | None) -> None:
+    """Suppression hors de la boucle asyncio ; un fichier absent n'est pas une erreur."""
+    for path in paths:
+        if path:
+            with contextlib.suppress(OSError):
+                await asyncio.to_thread(os.unlink, path)
+
+
 def _write_text(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(text)
 
@@ -2130,36 +2179,31 @@ async def requeue_dry_run_files(session: AsyncSession, library_id: int | None = 
     """Re-queue les fichiers marqués done dont le DERNIER job réussi était
     un dry-run : après passage en réel, permet de relancer sans attendre le
     scan (le tag conteneur est absent de l'original de toute façon)."""
-    stmt = select(MediaFile).where(MediaFile.status == MediaStatus.DONE)
+    last_success = (
+        select(Job.media_file_id, Job.dry_run)
+        .where(Job.state == JobState.SUCCESS)
+        .distinct(Job.media_file_id)
+        .order_by(Job.media_file_id, Job.id.desc())
+        .subquery()
+    )
+    stmt = (
+        select(MediaFile)
+        .join(last_success, last_success.c.media_file_id == MediaFile.id)
+        .where(MediaFile.status == MediaStatus.DONE, last_success.c.dry_run)
+    )
     if library_id is not None:
         stmt = stmt.where(MediaFile.library_id == library_id)
-    candidates = (await session.execute(stmt)).scalars().all()
-    requeued = 0
-    for mf in candidates:
-        last_job = (
-            (
-                await session.execute(
-                    select(Job)
-                    .where(Job.media_file_id == mf.id, Job.state == JobState.SUCCESS)
-                    .order_by(Job.id.desc())
-                    .limit(1)
-                )
-            )
-            .scalars()
-            .first()
-        )
-        if last_job is None or not last_job.dry_run:
-            continue
+    files = (await session.execute(stmt)).scalars().all()
+    for mf in files:
         mf.status = MediaStatus.QUEUED
         mf.applied_rule_hash = None
         _reset_series(mf)
-        requeued += 1
     logger.info(
         "Re-queue dry-run%s : %d fichier(s)",
         f" (bibliothèque {library_id})" if library_id else "",
-        requeued,
+        len(files),
     )
-    return requeued
+    return len(files)
 
 
 def reset_for_retry(mf: MediaFile) -> None:

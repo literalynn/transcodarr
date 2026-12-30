@@ -146,79 +146,66 @@ async def summary(
     qm: QueueManager = Depends(get_queue_manager),
     media_type: _MediaQuery = None,
 ) -> dict[str, Any]:
-    """KPIs du dashboard : traités/total, Go récupérés, gain moyen, débit, ETA."""
-    files = _media_conditions(MediaFile.library_id, media_type)
-    jobs = _media_conditions(Job.library_id, media_type)
-    total_files = (
-        await session.scalar(select(func.count()).select_from(MediaFile).where(*files))
-    ) or 0
-    by_status_rows = (
+    """KPIs du dashboard : traités/total, Go récupérés, ETA."""
+    kinds = [media_type] if media_type is not None else list(MediaType)
+    by_status: dict[str, int] = {}
+    queued: dict[MediaType, int] = {}
+    for kind, status, count in (
         await session.execute(
-            select(MediaFile.status, func.count()).where(*files).group_by(MediaFile.status)
+            select(Library.media_type, MediaFile.status, func.count())
+            .join(Library, Library.id == MediaFile.library_id)
+            .where(Library.media_type.in_(kinds))
+            .group_by(Library.media_type, MediaFile.status)
         )
-    ).all()
-    by_status = {status.value: count for status, count in by_status_rows}
-    processed = sum(by_status.get(s.value, 0) for s in _PROCESSED)
-
+    ).all():
+        by_status[status.value] = by_status.get(status.value, 0) + count
+        if status is MediaStatus.QUEUED:
+            queued[kind] = count
     bytes_saved = (
         await session.scalar(
             select(func.coalesce(func.sum(Job.bytes_saved), 0)).where(
-                Job.state == JobState.SUCCESS, Job.dry_run.is_(False), *jobs
+                Job.state == JobState.SUCCESS,
+                Job.dry_run.is_(False),
+                Job.finished_at.is_not(None),
+                *_media_conditions(Job.library_id, media_type),
             )
         )
     ) or 0
-    avg_gain = await session.scalar(
-        select(func.avg(Job.gain_percent)).where(Job.state == JobState.SUCCESS, *jobs)
-    )
 
-    day_ago = _now() - datetime.timedelta(hours=24)
-    done_24h = (
-        await session.scalar(
-            select(func.count())
-            .select_from(Job)
-            .where(Job.state == JobState.SUCCESS, Job.finished_at >= day_ago, *jobs)
-        )
-    ) or 0
-    # Durée moyenne des 50 derniers encodages réels (réussis ou sans gain),
-    # indépendante des périodes d'inactivité de la file
-    recent = (
-        select(Job.duration_s)
-        .where(
-            Job.state.in_((JobState.SUCCESS, JobState.SKIPPED_NO_GAIN)),
-            Job.duration_s > 0,
-            Job.finished_at.is_not(None),
-            *jobs,
-        )
-        .order_by(Job.finished_at.desc())
-        .limit(50)
-        .subquery()
-    )
-    avg_job_s = await session.scalar(select(func.avg(recent.c.duration_s)))
-    queued = by_status.get(MediaStatus.QUEUED.value, 0)
+    # Vidéo (GPU) et musique (CPU) avancent en parallèle : la file finit avec la
+    # plus longue des deux
+    config = await load_runtime_config(session)
+    workers = {
+        MediaType.VIDEO: min(qm.worker_count(), config.max_concurrent_jobs),
+        MediaType.MUSIC: config.audio_workers,
+    }
     eta_s: float | None = None
-    if avg_job_s and queued:
-        # Les workers encodent en parallèle (musique : pool CPU dédié)
-        if media_type is MediaType.MUSIC:
-            workers = (await load_runtime_config(session)).audio_workers
-        else:
-            workers = qm.worker_count()
-        eta_s = float(avg_job_s) * queued / max(1, workers)
+    for kind, waiting in queued.items():
+        # Durée moyenne des 50 derniers encodages réels (réussis ou sans gain),
+        # indépendante des périodes d'inactivité de la file
+        recent = (
+            select(Job.duration_s)
+            .where(
+                Job.state.in_((JobState.SUCCESS, JobState.SKIPPED_NO_GAIN)),
+                Job.duration_s > 0,
+                Job.finished_at.is_not(None),
+                *_media_conditions(Job.library_id, kind),
+            )
+            .order_by(Job.finished_at.desc())
+            .limit(50)
+            .subquery()
+        )
+        avg_job_s = await session.scalar(select(func.avg(recent.c.duration_s)))
+        if avg_job_s:
+            eta_s = max(eta_s or 0.0, float(avg_job_s) * waiting / max(1, workers[kind]))
 
-    dry_run_libs = (
-        await session.execute(select(Library.id, Library.name, Library.dry_run))
-    ).all()
     return {
-        "total_files": total_files,
-        "processed": processed,
+        "total_files": sum(by_status.values()),
+        "processed": sum(by_status.get(s.value, 0) for s in _PROCESSED),
         "by_status": by_status,
         "bytes_saved": int(bytes_saved),
-        "avg_gain_percent": float(avg_gain) if avg_gain is not None else None,
-        "throughput_files_per_hour": done_24h / 24.0,
         "eta_s": eta_s,
-        "queued": queued,
-        "libraries_dry_run": [
-            {"id": i, "name": n, "dry_run": d} for i, n, d in dry_run_libs
-        ],
+        "queued": sum(queued.values()),
     }
 
 
@@ -240,14 +227,21 @@ async def savings_over_time(
     bucket = _bucket_expr(unit)
     rows = (
         await session.execute(
-            select(bucket, func.sum(Job.bytes_saved), func.count())
+            select(
+                bucket,
+                func.sum(Job.bytes_saved),
+                func.count(),
+                func.sum(Job.gain_percent),
+                func.count(Job.gain_percent),
+            )
             .where(*conditions)
             .group_by(bucket)
         )
     ).all()
-    by_bucket = {_bucket_key(b): (int(saved or 0), int(n)) for b, saved, n in rows}
+    by_bucket = {_bucket_key(b): (int(saved or 0), int(n)) for b, saved, n, _, _ in rows}
     files = sum(n for _, n in by_bucket.values())
-    avg_gain = await session.scalar(select(func.avg(Job.gain_percent)).where(*conditions))
+    measured = sum(n for *_, n in rows)
+    avg_gain = sum(float(g or 0) for *_, g, _ in rows) / measured if measured else None
     cumulative = 0
     points: list[dict[str, Any]] = []
     for start in buckets:
@@ -259,7 +253,7 @@ async def savings_over_time(
         "unit": unit,
         "total_bytes": cumulative,
         "files": files,
-        "avg_gain_percent": float(avg_gain) if avg_gain is not None else None,
+        "avg_gain_percent": avg_gain,
         "points": points,
     }
 
@@ -269,7 +263,7 @@ async def codecs(
     session: AsyncSession = Depends(get_db),
     media_type: _MediaQuery = None,
 ) -> dict[str, Any]:
-    """Répartition des codecs avant/après (donut §7.4) : codec vidéo, ou
+    """Répartition des codecs actuels (donut §7.4) : codec vidéo, ou
     codec audio pour les bibliothèques musique."""
     codec_col: Any = MediaFile.audio_codec if media_type is MediaType.MUSIC else MediaFile.video_codec
     if media_type is None:
@@ -282,20 +276,8 @@ async def codecs(
             .group_by(codec_col)
         )
     ).all()
-    before_rows = (
-        await session.execute(
-            select(Job.src_codec, func.count())
-            .where(
-                Job.state == JobState.SUCCESS,
-                Job.src_codec.is_not(None),
-                *_media_conditions(Job.library_id, media_type),
-            )
-            .group_by(Job.src_codec)
-        )
-    ).all()
     return {
         "current": {c: n for c, n in current_rows},
-        "replaced_sources": {c: n for c, n in before_rows},
     }
 
 
@@ -391,18 +373,6 @@ async def throughput(
         )
     ).all()
     by_bucket = {_bucket_key(b): (int(n), float(dur or 0)) for b, n, dur in rows}
-    by_gpu = (
-        await session.execute(
-            select(
-                Job.gpu_id,
-                func.count(),
-                func.avg(Job.avg_fps),
-                func.sum(Job.duration_s),
-            )
-            .where(*conditions)
-            .group_by(Job.gpu_id)
-        )
-    ).all()
     files = sum(n for n, _ in by_bucket.values())
     # Débit moyen sur la durée écoulée de la période (depuis le 1er créneau)
     elapsed_h = (
@@ -421,15 +391,6 @@ async def throughput(
                 "gpu_hours": round(by_bucket.get(start, (0, 0.0))[1] / 3600.0, 3),
             }
             for start in buckets
-        ],
-        "by_gpu": [
-            {
-                "gpu_id": g,
-                "files": n,
-                "avg_fps": float(fps) if fps is not None else None,
-                "gpu_hours": float(dur or 0) / 3600.0,
-            }
-            for g, n, fps, dur in by_gpu
         ],
     }
 
@@ -476,16 +437,6 @@ async def failures(
     """Échecs par catégorie : tentatives (période) et fichiers en échec définitif."""
     job_filter = [*_period_conditions(days), *_media_conditions(Job.library_id, media_type)]
     file_filter = _media_conditions(MediaFile.library_id, media_type)
-    total_jobs = (
-        await session.scalar(select(func.count()).select_from(Job).where(*job_filter))
-    ) or 0
-    failed_jobs = (
-        await session.scalar(
-            select(func.count())
-            .select_from(Job)
-            .where(Job.state == JobState.FAILED, *job_filter)
-        )
-    ) or 0
     by_category = (
         await session.execute(
             select(
@@ -509,22 +460,10 @@ async def failures(
             )
         ).all()
     }
-    top_errors = (
-        await session.execute(
-            select(Job.error_message, Job.failure_category, func.count())
-            .where(Job.state == JobState.FAILED, Job.error_message.is_not(None), *job_filter)
-            .group_by(Job.error_message, Job.failure_category)
-            .order_by(func.count().desc())
-            .limit(15)
-        )
-    ).all()
     categories = {c for c, *_ in by_category} | set(failed_files)
     rows_by_cat = {c: (n, f, last) for c, n, f, last in by_category}
     return {
         "period_days": days,
-        "total_jobs": total_jobs,
-        "failed_jobs": failed_jobs,
-        "failure_rate": (failed_jobs / total_jobs) if total_jobs else 0.0,
         "failed_files_total": sum(failed_files.values()),
         "categories": sorted(
             (
@@ -543,9 +482,6 @@ async def failures(
             ),
             key=lambda item: (-item["failed_files"], -item["jobs"]),
         ),
-        "top_errors": [
-            {"error": e, "category": cat, "count": n} for e, cat, n in top_errors
-        ],
     }
 
 
@@ -561,69 +497,61 @@ async def reliability(
     du pré-vol, sans GPU, sont comptées à part)."""
     job_filter = [*_period_conditions(days), *_media_conditions(Job.library_id, media_type)]
     file_filter = _media_conditions(MediaFile.library_id, media_type)
-    preflight = Job.strategy == "preflight"
-    # Expressions réutilisées À L'IDENTIQUE dans SELECT et GROUP BY
-    is_preflight = func.coalesce(preflight, False)
-    is_early = func.coalesce(Job.error_message.like("abandon anticipé%"), False)
-
-    rows = (
+    not_preflight = or_(Job.strategy != "preflight", Job.strategy.is_(None))
+    outcomes = {
+        JobState.SUCCESS: "success",
+        JobState.FAILED: "failed",
+        JobState.SKIPPED_NO_GAIN: "no_gain",
+        JobState.CANCELLED: "cancelled",
+    }
+    counts = {"success": 0, "failed": 0, "no_gain": 0, "no_gain_early": 0,
+              "no_gain_preflight": 0, "cancelled": 0}
+    gpu_s = dict.fromkeys(outcomes.values(), 0.0)
+    first_try = 0
+    strategies: dict[str, dict[str, Any]] = {}
+    for state, strategy, n, duration, first in (
         await session.execute(
             select(
                 Job.state,
-                is_preflight,
-                is_early,
+                Job.strategy,
                 func.count(),
                 func.coalesce(func.sum(Job.duration_s), 0),
+                func.count().filter(Job.attempt <= 1),
             )
             .where(*job_filter)
-            .group_by(Job.state, is_preflight, is_early)
+            .group_by(Job.state, Job.strategy)
         )
-    ).all()
-    counts = {"success": 0, "failed": 0, "no_gain": 0, "no_gain_early": 0,
-              "no_gain_preflight": 0, "cancelled": 0}
-    gpu_s = {"success": 0.0, "failed": 0.0, "no_gain": 0.0, "cancelled": 0.0}
-    for state, is_preflight, is_early, n, dur in rows:
-        if state is JobState.SUCCESS:
-            counts["success"] += n
-            gpu_s["success"] += float(dur)
-        elif state is JobState.FAILED:
-            counts["failed"] += n
-            gpu_s["failed"] += float(dur)
-        elif state is JobState.SKIPPED_NO_GAIN:
-            if is_preflight:
+    ).all():
+        outcome = outcomes.get(state)
+        if outcome is None:
+            continue
+        if strategy == "preflight" and outcome in ("no_gain", "cancelled"):
+            if outcome == "no_gain":
                 counts["no_gain_preflight"] += n
-            else:
-                counts["no_gain"] += n
-                gpu_s["no_gain"] += float(dur)
-                if is_early:
-                    counts["no_gain_early"] += n
-        elif state is JobState.CANCELLED:
-            if not is_preflight:
-                counts["cancelled"] += n
-                gpu_s["cancelled"] += float(dur)
-    attempts = counts["success"] + counts["failed"] + counts["no_gain"]
-
-    first_try = (
+            continue
+        counts[outcome] += n
+        gpu_s[outcome] += float(duration)
+        if outcome == "success":
+            first_try += first
+        if strategy not in (None, "preflight") and outcome != "cancelled":
+            entry = strategies.setdefault(
+                strategy, {"strategy": strategy, "success": 0, "failed": 0, "no_gain": 0}
+            )
+            entry[outcome] += n
+    counts["no_gain_early"] = (
         await session.scalar(
             select(func.count())
             .select_from(Job)
-            .where(Job.state == JobState.SUCCESS, Job.attempt <= 1, *job_filter)
+            .where(
+                Job.state == JobState.SKIPPED_NO_GAIN,
+                Job.error_message.like("abandon anticipé%"),
+                *job_filter,
+            )
         )
     ) or 0
+    attempts = counts["success"] + counts["failed"] + counts["no_gain"]
     recovered = counts["success"] - first_try
 
-    # Fichiers : issue de chaque fichier tenté sur la période
-    file_outcomes = (
-        await session.execute(
-            select(
-                func.count(func.distinct(Job.media_file_id)),
-                func.count(func.distinct(Job.media_file_id)).filter(Job.state == JobState.SUCCESS),
-                func.count(func.distinct(Job.media_file_id)).filter(
-                    Job.state == JobState.SKIPPED_NO_GAIN
-                ),
-            ).where(*job_filter, or_(preflight.is_(False), Job.strategy.is_(None)))
-        )
-    ).one()
     failed_now = (
         await session.scalar(
             select(func.count())
@@ -654,7 +582,7 @@ async def reliability(
 
     attempt_filter = [
         *job_filter,
-        or_(preflight.is_(False), Job.strategy.is_(None)),
+        not_preflight,
         Job.state.in_((JobState.SUCCESS, JobState.FAILED, JobState.SKIPPED_NO_GAIN)),
     ]
     unit, buckets = await _timeline(session, days, attempt_filter)
@@ -675,21 +603,6 @@ async def reliability(
         if entry is not None:
             entry["no_gain" if state is JobState.SKIPPED_NO_GAIN else state.value] += n
 
-    strategy_rows = (
-        await session.execute(
-            select(Job.strategy, Job.state, func.count())
-            .where(*job_filter, Job.strategy.is_not(None), preflight.is_(False))
-            .where(Job.state.in_((JobState.SUCCESS, JobState.FAILED, JobState.SKIPPED_NO_GAIN)))
-            .group_by(Job.strategy, Job.state)
-        )
-    ).all()
-    strategies: dict[str, dict[str, Any]] = {}
-    for strategy, state, n in strategy_rows:
-        entry = strategies.setdefault(
-            strategy, {"strategy": strategy, "success": 0, "failed": 0, "no_gain": 0}
-        )
-        entry["no_gain" if state is JobState.SKIPPED_NO_GAIN else state.value] += n
-
     def _rate(num: int, den: int) -> float | None:
         return num / den if den else None
 
@@ -703,9 +616,6 @@ async def reliability(
         "first_try_rate": _rate(first_try, counts["success"]),
         "recovered_by_fallback": recovered,
         "files": {
-            "attempted": file_outcomes[0],
-            "succeeded": file_outcomes[1],
-            "no_gain": file_outcomes[2],
             "failed_now": failed_now,
             "retrying_now": retrying_now,
             "predicted_no_gain": predicted_no_gain,
@@ -731,7 +641,7 @@ async def progress_by_library(
             select(
                 Library.id,
                 Library.name,
-                func.count(MediaFile.id),
+                func.count(MediaFile.library_id),
                 cast(conform, Numeric),
             )
             .join(MediaFile, MediaFile.library_id == Library.id, isouter=True)

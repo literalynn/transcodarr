@@ -8,6 +8,7 @@ from pathlib import Path
 
 from transcoder.core.scanner import (
     FileFacts,
+    _walk_media_files,
     added_date,
     decide_status,
     estimate_gain_bytes,
@@ -54,6 +55,31 @@ def test_tagged_file_rule_changed_is_requeued() -> None:
     d = decide_status(_facts(container_tag=TAG_OK, rule_hash=HASH_NEW))
     assert d.status is MediaStatus.QUEUED
     assert d.rule_changed
+
+
+def test_tagged_file_already_judged_with_new_rule_is_left_alone() -> None:
+    """Le tag garde l'ancien hash : 8 épisodes « sans gain » avec la nouvelle règle
+    repartaient en file à chaque scan (prod)."""
+    for status in (MediaStatus.SKIPPED_NO_GAIN, MediaStatus.FAILED):
+        judged = {"container_tag": TAG_OK, "existing_status": status, "rule_hash": HASH_NEW}
+        assert decide_status(_facts(**judged, existing_applied_hash=HASH_NEW)).status is status
+        again = decide_status(_facts(**judged, existing_applied_hash=HASH_OK))
+        assert again.status is MediaStatus.QUEUED and again.rule_changed
+
+
+def test_walk_returns_attributes_and_skips_hidden(tmp_path: Path) -> None:
+    for name in ("a/1.mkv", "a/.cache/2.mkv", "a/.transcoder_tmp/3.mkv", "b/4.nfo", "b/.5.mkv"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(b"12345")
+    counts: list[int] = []
+    found = _walk_media_files(str(tmp_path), lambda p: p.endswith(".mkv"), counts.append)
+    path = str(tmp_path / "a" / "1.mkv")
+    assert list(found) == [path]
+    st = os.stat(path)
+    assert (found[path].st_size, found[path].st_mtime) == (5, st.st_mtime)
+    assert counts[-1] == 1
+    # Dossier disparu entre-temps : ignoré, le scan continue
+    assert _walk_media_files(str(tmp_path / "absent"), lambda _: True, counts.append) == {}
 
 
 def test_foreign_tag_is_requeued() -> None:
