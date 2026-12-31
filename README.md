@@ -38,6 +38,7 @@ Battle-tested on a single-server library of ~70k files.
 ### Encoding
 
 - **Hardware encoding** on Intel QSV/VAAPI (Arc, UHD Graphics): HEVC and AV1, 10-bit,
+  common sources (H.264 8-bit, HEVC, AV1, VP9) decoded on the GPU too, with a CPU fallback,
   multi-GPU with per-GPU worker counts and automatic QSV → VAAPI fallback.
 - **Bitrate ladders, not CRF guessing** — per-library tables of target/max/bufsize per
   resolution bucket (480p → 2160p) × SDR/HDR, with separate HEVC and AV1 ladders you can

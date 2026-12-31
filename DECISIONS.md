@@ -681,3 +681,20 @@ spécial) dont l'audio saute de 269 s — mkvmerge n'y voit que 3 pistes sur 9.
 - **Interface plus légère** : 875 Ko de JavaScript sur chaque page, ramenés à
   ~400 Ko, graphiques chargés après ; réponses compressées ; une seule liaison
   temps réel, et rien n'est rechargé dans un onglet caché.
+
+## 2026-12-31 — Décodage sur le GPU (0.13.0)
+
+- **La source est décodée par la carte** (VAAPI), et ses images passent à
+  l'encodeur QSV sans redescendre en RAM. Sur des extraits d'une minute, le temps
+  processeur de FFmpeg passe de 13 à 1,1 s (H.264 1080p), de 47 à 1,3 s (HEVC
+  1080p) et de 147 à 2,6 s (4K HDR). Fichier produit identique au bit près.
+- **Liste fermée de formats** : seuls ceux dont la sortie a été comparée et trouvée
+  identique. H.264 10 bits et HEVC 4:2:2 sont refusés par la carte ; MPEG-2, VC-1
+  et MPEG-4 restent logiciels. Une source à grain synthétique (AV1) aussi : chaque
+  décodeur recrée le grain à sa façon, la sortie n'était plus identique.
+- **VAAPI et non `-hwaccel qsv`** : ce dernier changeait la courbe de transfert
+  annoncée dans le flux 4K HDR10.
+- **Repli dans le même job** : si l'encodage échoue pour une raison que le décodeur
+  peut expliquer, il est refait avec le décodage logiciel, sans compter de tentative.
+- **La vérification finale reste sur le processeur** : sur des fichiers AV1 abîmés
+  de quelques octets, le décodeur logiciel a signalé 6 cas sur 6, la carte aucun.

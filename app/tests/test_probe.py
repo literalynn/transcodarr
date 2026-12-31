@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from transcoder.core.probe import parse_probe
+from transcoder.core.probe import has_film_grain, parse_probe
 from transcoder.enums import HdrFormat, ResolutionBucket
 
 
@@ -51,6 +51,16 @@ def test_bitrate_from_bps_tag() -> None:
     s = _video_stream(bit_rate=None, tags={"BPS-eng": "6500000"})
     p = parse_probe("/x/f.mkv", _fmt([s]))
     assert p.video_bitrate_kbps == 6500
+
+
+def test_film_grain_flag() -> None:
+    def probe(**video: Any) -> Any:
+        stream = {"index": 0, "codec_type": "video", "codec_name": "av1", **video}
+        return parse_probe("/m/a.mkv", {"format": {}, "streams": [stream]})
+
+    assert has_film_grain(probe(film_grain=1))
+    assert not has_film_grain(probe(film_grain=0))
+    assert not has_film_grain(probe())
 
 
 def test_hdr10_with_mastering_metadata() -> None:

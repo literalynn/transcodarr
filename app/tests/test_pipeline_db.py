@@ -106,7 +106,8 @@ def _runtime_config(tmp_path: Path) -> RuntimeConfig:
     )
 
 
-async def test_claim_process_validate_replace(tmp_path: Path) -> None:
+@pytest.mark.parametrize("gpu_decode_fails", [False, True])
+async def test_claim_process_validate_replace(tmp_path: Path, gpu_decode_fails: bool) -> None:
     from sqlalchemy import select
 
     from transcoder.core.capabilities import Capabilities, EncoderTest, GpuCapability
@@ -236,6 +237,8 @@ async def test_claim_process_validate_replace(tmp_path: Path) -> None:
         def software_cmd(params: BuildParams) -> list[str]:
             # Même squelette §5.3 que le builder (plan de pistes, options
             # d'entrée de la stratégie), encodeur logiciel
+            if gpu_decode_fails and params.gpu_decode:
+                return ["sh", "-c", "echo 'Failed to configure output pad' >&2; exit 218"]
             return [
                 params.ffmpeg_path, "-hide_banner", "-nostdin", "-y",
                 *input_flags(params.strategy, params.input_format),
@@ -278,6 +281,10 @@ async def test_claim_process_validate_replace(tmp_path: Path) -> None:
             assert job.bytes_saved is not None and job.bytes_saved > 0
             assert job.trashed_path is not None
             assert job.dst_path == str(src)
+            assert job.diagnostics is not None
+            decode = job.diagnostics["strategy"]["decode"]
+            assert decode == ("cpu_fallback" if gpu_decode_fails else "cpu")
+            assert job.ffmpeg_cmd is not None and job.ffmpeg_cmd[0] == FFMPEG
 
             mf2 = await session.get(MediaFile, media_id)
             assert mf2 is not None

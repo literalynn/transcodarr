@@ -37,7 +37,7 @@ import os
 import time
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from sqlalchemy import delete, func, or_, select, update
@@ -71,6 +71,7 @@ from transcoder.core.failures import (
     classify_legacy,
     classify_validation_failure,
     key_error_lines,
+    may_be_gpu_decode_failure,
 )
 from transcoder.core.mkvmerge import (
     AssemblyError,
@@ -90,6 +91,7 @@ from transcoder.core.preflight import (
 from transcoder.core.probe import (
     MediaProbe,
     ProbeError,
+    has_film_grain,
     is_legacy_timestamp_format,
     probe_file,
     probe_stream_timeline,
@@ -203,6 +205,8 @@ class _Prepared:
     # intermédiaire, mkvmerge produit tmp_path
     intermediate_path: str | None = None
     mkvmerge_cmd: list[str] | None = None
+    # Même encodage décodé par le processeur, si `cmd` décode sur le GPU
+    cpu_decode_cmd: list[str] | None = None
 
 
 @dataclass(slots=True)
@@ -665,6 +669,28 @@ class QueueManager:
                 on_log_line=on_log,
                 cancel_event=cancel_event,
             )
+            if (
+                prep.cpu_decode_cmd is not None
+                and result.exit_code != 0
+                and not cancel_event.is_set()
+                and may_be_gpu_decode_failure(result.exit_code, result.log_tail)
+            ):
+                logger.warning(
+                    "Job %d : échec avec le décodage GPU (code %d), reprise avec le décodage CPU",
+                    job_id,
+                    result.exit_code,
+                )
+                await self._switch_to_cpu_decode(job_id, prep, prep.cpu_decode_cmd)
+                if abort_monitor is not None:
+                    abort_monitor.reset()
+                result = await run_ffmpeg(
+                    prep.cpu_decode_cmd,
+                    duration_s=probe.duration_s,
+                    log_path=prep.log_path,
+                    on_progress=on_progress,
+                    on_log_line=on_log,
+                    cancel_event=cancel_event,
+                )
 
             logger.info(
                 "Job %d : encodage terminé (code %d, fps moyen %s, vitesse x%s)",
@@ -1123,24 +1149,27 @@ class QueueManager:
             )
 
         # --- 11. Commande --------------------------------------------------------------------------
+        params = BuildParams(
+            ffmpeg_path=config.ffmpeg_path,
+            src_path=src_path,
+            dst_path=ffmpeg_dst,
+            gpu_api=gpu_api,
+            drm_node=gpu_cap.drm_node,
+            rule=rule,
+            container=lib.container,
+            plan=plan,
+            src_bit_depth=probe.bit_depth,
+            stream_plan=ffmpeg_plan,
+            p5_zero_copy=gpu_cap.p5_zero_copy and gpu_api is gpu_cap.effective_api,
+            strategy=strategy,
+            input_format=probe.format_name,
+            src_codec=probe.video_codec,
+            src_pix_fmt=probe.pix_fmt,
+            gpu_decode=not has_film_grain(probe),
+        )
         try:
-            cmd = build_ffmpeg_cmd(
-                BuildParams(
-                    ffmpeg_path=config.ffmpeg_path,
-                    src_path=src_path,
-                    dst_path=ffmpeg_dst,
-                    gpu_api=gpu_api,
-                    drm_node=gpu_cap.drm_node,
-                    rule=rule,
-                    container=lib.container,
-                    plan=plan,
-                    src_bit_depth=probe.bit_depth,
-                    stream_plan=ffmpeg_plan,
-                    p5_zero_copy=gpu_cap.p5_zero_copy and gpu_api is gpu_cap.effective_api,
-                    strategy=strategy,
-                    input_format=probe.format_name,
-                )
-            )
+            cmd = build_ffmpeg_cmd(params)
+            cpu_cmd = build_ffmpeg_cmd(replace(params, gpu_decode=False))
         except BuildError as exc:
             raise await abort(Failure(FailureCategory.SOURCE_UNREADABLE, str(exc))) from None
 
@@ -1157,6 +1186,7 @@ class QueueManager:
                 "used": strategy.value,
                 "requested": requested.value,
                 "gpu_api": gpu_api.value,
+                "decode": "cpu" if cmd == cpu_cmd else "gpu",
                 "attempt": work.attempt,
                 "container": lib.container.value,
                 "input_format": probe.format_name,
@@ -1220,7 +1250,23 @@ class QueueManager:
             log_offset=log_offset,
             intermediate_path=intermediate_path,
             mkvmerge_cmd=mkvmerge_cmd,
+            cpu_decode_cmd=None if cmd == cpu_cmd else cpu_cmd,
         )
+
+    async def _switch_to_cpu_decode(self, job_id: int, prep: _Prepared, cmd: list[str]) -> None:
+        """Le job doit montrer la commande qui a produit le fichier, et la validation
+        ne lire que le log de ce second essai."""
+        self._set_phase(job_id, "encodage (décodage CPU)")
+        note = "# décodage GPU en échec, reprise avec le CPU : " + " ".join(cmd) + "\n"
+        with contextlib.suppress(OSError):
+            prep.log_offset = _append_log(prep.log_path, note)
+        prep.diagnostics["strategy"]["decode"] = "cpu_fallback"
+        async with session_scope() as session:
+            await session.execute(
+                update(Job)
+                .where(Job.id == job_id)
+                .values(ffmpeg_cmd=cmd, diagnostics=prep.diagnostics)
+            )
 
     # ------------------------------------------------------------------
     # Pipeline d'un fichier musical
@@ -2119,6 +2165,13 @@ def _target_codec(job: Job) -> Codec | None:
         if arg.startswith("av1_"):
             return Codec.AV1
     return None
+
+
+def _append_log(log_path: str, text: str) -> int:
+    """Ajoute au log du job et renvoie sa nouvelle taille."""
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(text)
+        return fh.tell()
 
 
 def _write_log_header(

@@ -285,6 +285,24 @@ def classify_ffmpeg_failure(exit_code: int | None, log: str | None) -> Failure:
     return Failure(FailureCategory.UNKNOWN, f"échec FFmpeg ({exit_desc})", detail)
 
 
+# Échecs que le décodeur du GPU peut causer : l'encodage est refait avec le
+# décodage logiciel. Une piste non muxable ou un disque plein n'y gagnerait rien.
+_GPU_DECODE_SUSPECTS = frozenset(
+    {
+        FailureCategory.HW_DEVICE,
+        FailureCategory.HW_ENCODER,
+        FailureCategory.SOURCE_CORRUPT,
+        FailureCategory.MUX_OTHER,
+        FailureCategory.ENCODER_CRASH,
+        FailureCategory.UNKNOWN,
+    }
+)
+
+
+def may_be_gpu_decode_failure(exit_code: int | None, log: str | None) -> bool:
+    return classify_ffmpeg_failure(exit_code, log).category in _GPU_DECODE_SUSPECTS
+
+
 # Contrôle de validation → catégorie (le contrôle 1 est reclassé via le log)
 _CHECK_CATEGORIES: dict[str, FailureCategory] = {
     "2_output_exists": FailureCategory.OUTPUT_MISSING,

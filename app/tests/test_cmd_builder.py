@@ -6,6 +6,8 @@ commande est vérifiée structurellement, sans binaire FFmpeg ni GPU.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from transcoder.core.cmd_builder import BuildError, BuildParams, build_ffmpeg_cmd
@@ -48,6 +50,7 @@ def _probe(
     dv_profile: int | None = None,
     dv_compat: int | None = None,
     pix_fmt: str = "yuv420p",
+    codec_name: str = "hevc",
 ) -> MediaProbe:
     side_data = []
     if dv_profile is not None:
@@ -63,7 +66,7 @@ def _probe(
     stream = {
         "index": 0,
         "codec_type": "video",
-        "codec_name": "hevc",
+        "codec_name": codec_name,
         "width": 3840,
         "height": 2160,
         "pix_fmt": pix_fmt,
@@ -93,6 +96,7 @@ def _build(
     is_hdr_rule: bool | None = None,
     zero_copy: bool = False,
     strategy: Strategy = Strategy.STANDARD,
+    gpu_decode: bool = False,
 ) -> list[str]:
     plan = plan_treatment(
         probe, hdr_policy=hdr_policy, dv_policy=DvPolicy.CONVERT_TO_HDR10, caps=CAPS
@@ -113,6 +117,9 @@ def _build(
             p5_zero_copy=zero_copy,
             strategy=strategy,
             input_format=probe.format_name,
+            src_codec=probe.video_codec,
+            src_pix_fmt=probe.pix_fmt,
+            gpu_decode=gpu_decode,
         )
     )
 
@@ -178,6 +185,59 @@ def test_sdr_10bit_source_stays_10bit() -> None:
     cmd = _build(_probe(pix_fmt="yuv420p10le"))
     assert cmd[cmd.index("-pix_fmt") + 1] == "p010le"
     assert cmd[cmd.index("-profile:v") + 1] == "main10"
+
+
+# ---------------------------------------------------------------------------
+# Décodage sur le GPU
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("codec_name", "pix_fmt"),
+    [
+        ("h264", "yuv420p"),
+        ("h264", "yuvj420p"),
+        ("hevc", "yuv420p"),
+        ("hevc", "yuv420p10le"),
+        ("av1", "yuv420p10le"),
+        ("vp9", "yuv420p"),
+    ],
+)
+def test_gpu_decode_stays_on_gpu(codec_name: str, pix_fmt: str) -> None:
+    probe = _probe(codec_name=codec_name, pix_fmt=pix_fmt)
+    cmd = _build(probe, gpu_decode=True)
+    _assert_common_skeleton(cmd)
+    joined = " ".join(cmd)
+    assert f"-init_hw_device vaapi=va:{NODE} -init_hw_device qsv=hw@va" in joined
+    assert "-hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi" in joined
+    assert cmd.index("-hwaccel") < cmd.index("-i")
+    assert _vf(cmd) == "hwmap=derive_device=qsv,format=qsv"
+    assert "-pix_fmt" not in cmd  # surfaces GPU : aucune conversion possible
+    assert ("main10" in cmd) == pix_fmt.endswith("10le")
+
+
+def test_gpu_decode_keeps_hdr10_flags() -> None:
+    probe = _probe(transfer="smpte2084", dv_profile=8, dv_compat=1, pix_fmt="yuv420p10le")
+    cmd = _build(probe, gpu_decode=True)
+    assert "-hwaccel" in cmd
+    assert cmd[cmd.index("-color_trc") + 1] == "smpte2084"
+    assert cmd[cmd.index("-profile:v") + 1] == "main10"
+
+
+@pytest.mark.parametrize(
+    ("probe", "options"),
+    [
+        (_probe(codec_name="h264", pix_fmt="yuv420p10le"), {}),  # Hi10P : refusé par la carte
+        (_probe(pix_fmt="yuv422p10le"), {}),
+        (_probe(codec_name="mpeg4"), {}),
+        (_probe(), {"api": GpuApi.VAAPI}),
+        (_probe(), {"strategy": Strategy.TOLERANT}),  # source abîmée : décodeur logiciel
+        (_probe(transfer="smpte2084", dv_profile=5, pix_fmt="yuv420p10le"), {}),  # libplacebo
+        (_probe(transfer="smpte2084"), {}),  # HDR 8 bits : la sortie est en 10 bits
+    ],
+)
+def test_gpu_decode_leaves_other_commands_unchanged(
+    probe: MediaProbe, options: dict[str, Any]
+) -> None:
+    assert _build(probe, gpu_decode=True, **options) == _build(probe, **options)
 
 
 # ---------------------------------------------------------------------------

@@ -435,6 +435,12 @@ def parse_probe(
     )
 
 
+def has_film_grain(probe: MediaProbe) -> bool:
+    """Grain synthétique : recréé par le décodeur, donc différent d'un décodeur à l'autre."""
+    streams = probe.raw.get("streams") or []
+    return any(s.get("film_grain") for s in streams if isinstance(s, dict))
+
+
 # ---------------------------------------------------------------------------
 # Exécution ffprobe (async)
 # ---------------------------------------------------------------------------

@@ -67,6 +67,10 @@ class EarlyAbortMonitor:
         )
         self._alert: tuple[float, int] | None = None
 
+    def reset(self) -> None:
+        """Encodage repris du début : la mesure en attente ne vaut plus."""
+        self._alert = None
+
     def update(self, percent: float | None, written_bytes: int | None) -> AbortDecision | None:
         """Nouvelle mesure ; renvoie la décision d'abandon quand elle est confirmée."""
         if (

@@ -11,6 +11,7 @@ from transcoder.core.failures import (
     classify_validation_failure,
     describe_exit_code,
     key_error_lines,
+    may_be_gpu_decode_failure,
 )
 
 LIBVA_NOISE = "\n".join(
@@ -93,6 +94,19 @@ def test_signals() -> None:
 def test_hw_encoder_error() -> None:
     log = "[hevc_qsv @ 0x5] Error during encoding: device failed (-17)\n"
     assert classify_ffmpeg_failure(1, log).category is FailureCategory.HW_ENCODER
+
+
+def test_gpu_decode_suspects() -> None:
+    refused = (
+        "[h264 @ 0x55] Failed setup for format vaapi: hwaccel initialisation returned error.\n"
+        "[Parsed_hwmap_0 @ 0x7f] Failed to create frame context for reverse mapping: -38."
+    )
+    assert may_be_gpu_decode_failure(218, refused)
+    assert may_be_gpu_decode_failure(-11, "")
+    # Refaire l'encodage n'y changerait rien
+    assert not may_be_gpu_decode_failure(234, "Subtitle codec 94213 is not supported.")
+    assert not may_be_gpu_decode_failure(228, "No space left on device")
+    assert not may_be_gpu_decode_failure(255, "")
 
 
 def test_unknown_without_message() -> None:

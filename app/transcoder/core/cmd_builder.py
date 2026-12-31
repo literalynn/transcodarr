@@ -5,8 +5,9 @@ Aucun accès disque/GPU : (sonde, règle, GPU, plan de traitement, chemins)
 DV P5/tonemap) sont couvertes par les tests unitaires sans encodeur réel.
 
 Choix documentés :
-- décodage logiciel + encodage GPU (squelette §5.3) : robuste quel que
-  soit le codec source, au prix d'un peu de CPU ;
+- décodage sur le GPU (VAAPI → QSV, sans repasser par la RAM) pour les formats
+  dont la sortie est identique au bit près au décodage logiciel ; logiciel pour
+  tous les autres et pour chaque repli ;
 - P5 : deux variantes libplacebo — zéro-copie (chaîne Vulkan→QSV/VAAPI du
   §5.3.1, validée au démarrage par capabilities.py) et repli logiciel
   (libplacebo sort des frames p010le en RAM, l'encodeur les reprend) ;
@@ -57,6 +58,10 @@ class BuildParams:
     strategy: Strategy = Strategy.STANDARD
     # format_name ffprobe de la source (« avi », « mpegts »…)
     input_format: str | None = None
+    src_codec: str | None = None
+    src_pix_fmt: str | None = None
+    # Souhaité : sans effet si le format source ou le traitement l'interdit
+    gpu_decode: bool = False
 
 
 _ENCODERS: dict[tuple[Codec, GpuApi], str] = {
@@ -64,6 +69,19 @@ _ENCODERS: dict[tuple[Codec, GpuApi], str] = {
     (Codec.AV1, GpuApi.QSV): "av1_qsv",
     (Codec.HEVC, GpuApi.VAAPI): "hevc_vaapi",
     (Codec.AV1, GpuApi.VAAPI): "av1_vaapi",
+}
+
+# Formats source décodés par le GPU → surface obtenue. Liste mesurée (Arc A770) :
+# absents = refusés par la carte (H.264 10 bits, HEVC 4:2:2) ou jamais comparés.
+_GPU_DECODE_SURFACES: dict[tuple[str, str], str] = {
+    ("h264", "yuv420p"): "nv12",
+    ("h264", "yuvj420p"): "nv12",
+    ("hevc", "yuv420p"): "nv12",
+    ("hevc", "yuvj420p"): "nv12",
+    ("hevc", "yuv420p10le"): "p010le",
+    ("av1", "yuv420p"): "nv12",
+    ("av1", "yuv420p10le"): "p010le",
+    ("vp9", "yuv420p"): "nv12",
 }
 
 # Flags colorimétrie par type de sortie (§5.3)
@@ -141,10 +159,33 @@ def _needs_libplacebo(plan: TreatmentPlan) -> bool:
     return plan.action in (TreatmentAction.P5_LIBPLACEBO, TreatmentAction.TONEMAP_SDR)
 
 
+def _uses_gpu_decode(params: BuildParams) -> bool:
+    """Décodage GPU : première tentative seulement, sans filtre logiciel, et si
+    la surface décodée a déjà la profondeur attendue en sortie."""
+    surface = _GPU_DECODE_SURFACES.get((params.src_codec or "", params.src_pix_fmt or ""))
+    return (
+        params.gpu_decode
+        and params.gpu_api is GpuApi.QSV
+        and params.strategy is Strategy.STANDARD
+        and not _needs_libplacebo(params.plan)
+        and surface == _pix_fmt_for(params.plan, params.src_bit_depth)
+    )
+
+
 def _hw_init(params: BuildParams) -> list[str]:
     """Déclaration des devices matériels selon l'API et l'usage de libplacebo."""
     api, node = params.gpu_api, params.drm_node
     lp = _needs_libplacebo(params.plan)
+    if _uses_gpu_decode(params):
+        # Décodeurs VAAPI et non QSV : -hwaccel qsv changeait les tags HDR10
+        return [
+            "-init_hw_device", f"vaapi=va:{node}",
+            "-init_hw_device", "qsv=hw@va",
+            "-filter_hw_device", "hw",
+            "-hwaccel", "vaapi",
+            "-hwaccel_device", "va",
+            "-hwaccel_output_format", "vaapi",
+        ]
     if api is GpuApi.QSV:
         if lp and params.p5_zero_copy:
             # Chaîne Vulkan→QSV du §5.3.1 : libplacebo sur device Vulkan,
@@ -197,6 +238,9 @@ def _video_filter(params: BuildParams) -> list[str]:
     if api is GpuApi.VAAPI:
         # Décodage logiciel → format cible → upload VAAPI
         return ["-vf", f"format={pix},hwupload"]
+
+    if _uses_gpu_decode(params):
+        return ["-vf", "hwmap=derive_device=qsv,format=qsv"]
 
     # QSV sans filtre : l'encodeur accepte les frames système, -pix_fmt suffit
     return []
@@ -303,8 +347,9 @@ def build_ffmpeg_cmd(params: BuildParams) -> list[str]:
 
     if not vf and params.gpu_api is GpuApi.QSV:
         cmd += ["-pix_fmt", pix]
-        if params.rule.codec is Codec.HEVC and pix == "p010le":
-            cmd += ["-profile:v", "main10"]
+    encodes_directly = not vf or _uses_gpu_decode(params)
+    if encodes_directly and params.rule.codec is Codec.HEVC and pix == "p010le":
+        cmd += ["-profile:v", "main10"]
     cmd += vf
     cmd += _color_flags(plan)
 

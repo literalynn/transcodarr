@@ -50,6 +50,14 @@ def test_transient_spike_is_not_confirmed() -> None:
     assert _run(monitor, size) is None
 
 
+def test_restarted_encode_forgets_pending_alert() -> None:
+    monitor = EarlyAbortMonitor(src_size_bytes=1000, min_gain_percent=5.0)
+    assert monitor.update(20.0, 400) is None  # alerte en attente
+    monitor.reset()
+    assert monitor.update(40.0, 800) is None  # première mesure du nouvel essai
+    assert monitor.update(55.0, 1100) is not None
+
+
 def test_decision_carries_audit_figures() -> None:
     monitor = EarlyAbortMonitor(src_size_bytes=1000 * MB, min_gain_percent=5.0)
     assert monitor.update(10.0, 150 * MB) is None  # avant 15 % : jamais
